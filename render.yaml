@@ -1,0 +1,17 @@
+# Render Blueprint: New > Blueprint > pick this repo. Needs a paid instance type because the SQLite file lives on a persistent disk.
+services:
+  - type: web
+    name: homeledger
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    numInstances: 1
+    envVars:
+      - key: TRUST_PROXY
+        value: "true"
+      - key: APP_NAME
+        value: HomeLedger
+    disk:
+      name: homeledger-data
+      mountPath: /data
+      sizeGB: 1

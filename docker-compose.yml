@@ -1,0 +1,11 @@
+services:
+  homeledger:
+    build: .
+    restart: unless-stopped
+    ports: ["3000:3000"]
+    environment:
+      APP_NAME: HomeLedger        # change the product name here
+    volumes:
+      - homeledger-data:/data     # the SQLite database lives here, so keep this volume
+volumes:
+  homeledger-data:

@@ -1,0 +1,12 @@
+{
+  "name": "homeledger",
+  "version": "1.0.0",
+  "description": "Collaborative household expense & bill management",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/api.test.js"
+  },
+  "engines": { "node": ">=22.13" },
+  "license": "MIT"
+}
