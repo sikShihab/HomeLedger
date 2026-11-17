@@ -32,17 +32,18 @@ CREATE TABLE IF NOT EXISTS households (
 CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   name TEXT NOT NULL, avatar TEXT, role TEXT NOT NULL DEFAULT 'member',
-  can_expense INTEGER NOT NULL DEFAULT 1, can_bill INTEGER NOT NULL DEFAULT 1, can_payment INTEGER NOT NULL DEFAULT 1,
+  can_expense INTEGER NOT NULL DEFAULT 0, can_bill INTEGER NOT NULL DEFAULT 0, can_payment INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL, removed_at TEXT);
 CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, created_at TEXT NOT NULL);
+  token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE, created_at TEXT NOT NULL,
+  device_label TEXT, last_seen_at TEXT);
 CREATE TABLE IF NOT EXISTS invites (
   id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   token TEXT NOT NULL UNIQUE, role TEXT NOT NULL DEFAULT 'member', created_by TEXT, created_at TEXT NOT NULL,
   expires_at TEXT, max_uses INTEGER, uses INTEGER NOT NULL DEFAULT 0, revoked_at TEXT);
 CREATE TABLE IF NOT EXISTS device_links (
   token_hash TEXT PRIMARY KEY, member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-  expires_at TEXT NOT NULL, used_at TEXT);
+  expires_at TEXT NOT NULL, used_at TEXT, code_hash TEXT, replace_sessions INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS entries (
   id TEXT PRIMARY KEY, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   type TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL, amount_cents INTEGER NOT NULL,
@@ -59,6 +60,11 @@ CREATE TABLE IF NOT EXISTS activity (
   id INTEGER PRIMARY KEY AUTOINCREMENT, household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
   member_id TEXT, text TEXT NOT NULL, created_at TEXT NOT NULL);
 `);
+
+try { db.exec('ALTER TABLE sessions ADD COLUMN device_label TEXT'); } catch {}
+try { db.exec('ALTER TABLE sessions ADD COLUMN last_seen_at TEXT'); } catch {}
+try { db.exec('ALTER TABLE device_links ADD COLUMN code_hash TEXT'); } catch {}
+try { db.exec('ALTER TABLE device_links ADD COLUMN replace_sessions INTEGER NOT NULL DEFAULT 0'); } catch {}
 
 /* housekeeping: drop expired sessions, used or expired sign-in links */
 function purgeStale() {
@@ -138,8 +144,17 @@ function broadcast(hid, payload) {
   const msg = `event: change\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const c of set) c.res.write(msg);
 }
-function closeStreams(memberId) {
-  for (const [hid, set] of streams) for (const c of [...set]) if (c.memberId === memberId) { c.res.end(); set.delete(c); }
+function closeStreams(memberId, keepSessionHash = null) {
+  for (const [hid, set] of streams) for (const c of [...set]) {
+    if (c.memberId === memberId && (!keepSessionHash || c.sessionHash !== keepSessionHash)) {
+      try { c.res.end(); } catch {} set.delete(c);
+    }
+  }
+}
+function closeSessionStream(sessionHash) {
+  for (const [, set] of streams) for (const c of [...set]) {
+    if (c.sessionHash === sessionHash) { try { c.res.end(); } catch {} set.delete(c); }
+  }
 }
 setInterval(() => {
   for (const set of streams.values()) for (const c of set) c.res.write(': keepalive\n\n');
@@ -152,24 +167,49 @@ function logActivity(member, text) {
 }
 
 /* ───────────── auth ───────────── */
-function createSession(memberId) {
+function deviceLabelFromReq(req) {
+  const ua = String(req?.headers?.['user-agent'] || '');
+  if (!ua) return 'Unknown device';
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Chrome\//.test(ua) && !/Chromium/.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) && !/Chrome/.test(ua) ? 'Safari' : /node|undici/i.test(ua) ? 'API Client' : 'Browser';
+  const os = /iPhone|iPad|iOS/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X|Macintosh/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : 'Device';
+  return `${browser} on ${os}`;
+}
+function newPairCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(8);
+  let out = '';
+  for (let i = 0; i < 8; i++) out += chars[bytes[i] % chars.length];
+  return out.slice(0, 4) + '-' + out.slice(4);
+}
+const normCode = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+function createSession(memberId, req) {
   const token = newToken();
-  run('INSERT INTO sessions(token_hash, member_id, created_at) VALUES (?,?,?)', sha(token), memberId, nowIso());
+  const t = nowIso();
+  run('INSERT INTO sessions(token_hash, member_id, created_at, device_label, last_seen_at) VALUES (?,?,?,?,?)',
+    sha(token), memberId, t, deviceLabelFromReq(req), t);
   return token;
 }
 function auth(req) {
   const m = /^Bearer (\S+)$/.exec(req.headers.authorization || '');
   if (!m) throw new HttpError(401, 'Please sign in');
-  const row = get(`SELECT m.*, s.created_at AS s_created FROM sessions s JOIN members m ON m.id = s.member_id
-                   WHERE s.token_hash = ? AND m.removed_at IS NULL`, sha(m[1]));
+  const h = sha(m[1]);
+  const row = get(`SELECT m.*, s.created_at AS s_created, s.last_seen_at AS s_last_seen FROM sessions s JOIN members m ON m.id = s.member_id
+                   WHERE s.token_hash = ? AND m.removed_at IS NULL`, h);
   if (!row || Date.now() - Date.parse(row.s_created) > SESSION_DAYS * 864e5) throw new HttpError(401, 'Session expired — please sign in again');
+  const now = nowIso();
+  if (!row.s_last_seen || Date.now() - Date.parse(row.s_last_seen) > 60e3) {
+    try { run('UPDATE sessions SET last_seen_at=?, device_label=COALESCE(device_label, ?) WHERE token_hash=?', now, deviceLabelFromReq(req), h); } catch {}
+  }
+  row.session_hash = h;
   return row;
 }
 const isAdmin = (m) => m.role === 'admin';
 function needAdmin(m) { if (!isAdmin(m)) throw new HttpError(403, 'Only admins can do that'); }
 function pubMember(m) {
-  return { id: m.id, name: m.name, avatar: m.avatar, role: m.role, canExpense: !!m.can_expense, canBill: !!m.can_bill,
-           canPayment: !!m.can_payment, removed: !!m.removed_at, joinedAt: m.created_at };
+  const adm = m.role === 'admin';
+  return { id: m.id, name: m.name, avatar: m.avatar, role: m.role, canExpense: adm, canBill: adm,
+           canPayment: adm, removed: !!m.removed_at, joinedAt: m.created_at };
 }
 function activeAdmins(hid) { return get(`SELECT COUNT(*) c FROM members WHERE household_id=? AND role='admin' AND removed_at IS NULL`, hid).c; }
 
@@ -178,12 +218,13 @@ function entriesWithPaid(hid) {
   return all(`SELECT e.*, COALESCE(SUM(p.amount_cents),0) AS paid_cents FROM entries e
               LEFT JOIN payments p ON p.expense_id = e.id WHERE e.household_id = ? GROUP BY e.id`, hid);
 }
-function outEntry(e, today) {
+function outEntry(e, today, entryPayments = []) {
   const remaining = e.amount_cents - e.paid_cents;
   const overdue = remaining > 0 && !!e.due_date && e.due_date < today;
   return { id: e.id, type: e.type, category: e.category, title: e.title, amount: e.amount_cents, paid: e.paid_cents,
            remaining, date: e.entry_date, due: e.due_date, notes: e.notes, split: JSON.parse(e.split),
            createdBy: e.created_by, createdAt: e.created_at,
+           payers: entryPayments.map((p) => ({ id: p.id, memberId: p.payer_id, amount: p.amount_cents, date: p.paid_on })),
            status: remaining <= 0 ? 'paid' : e.paid_cents > 0 ? 'partial' : 'pending', overdue };
 }
 function computeBalances(members, entries, payments) {
@@ -223,6 +264,12 @@ function buildState(member, month, today) {
   const memberRows = all('SELECT * FROM members WHERE household_id=? ORDER BY removed_at IS NOT NULL, created_at', hid);
   const rawEntries = entriesWithPaid(hid);
   const rawPayments = all('SELECT * FROM payments WHERE household_id=?', hid);
+  const payByEntry = new Map();
+  for (const p of rawPayments) {
+    if (!p.expense_id) continue;
+    if (!payByEntry.has(p.expense_id)) payByEntry.set(p.expense_id, []);
+    payByEntry.get(p.expense_id).push(p);
+  }
 
   const inMonth = (e, m) => e.entry_date.slice(0, 7) === m;
   const sumCat = (m) => {
@@ -244,9 +291,9 @@ function buildState(member, month, today) {
   const contributions = {};
   for (const p of rawPayments) if (p.expense_id && monthEntryIds.has(p.expense_id)) contributions[p.payer_id] = (contributions[p.payer_id] || 0) + p.amount_cents;
 
-  const entries = rawEntries.filter((e) => inMonth(e, month)).map((e) => outEntry(e, today))
+  const entries = rawEntries.filter((e) => inMonth(e, month)).map((e) => outEntry(e, today, payByEntry.get(e.id) || []))
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
-  const open = rawEntries.map((e) => outEntry(e, today)).filter((e) => e.remaining > 0)
+  const open = rawEntries.map((e) => outEntry(e, today, payByEntry.get(e.id) || [])).filter((e) => e.remaining > 0)
     .sort((a, b) => (a.due || '9999') < (b.due || '9999') ? -1 : 1);
   const overdue = open.filter((e) => e.overdue);
 
@@ -258,10 +305,11 @@ function buildState(member, month, today) {
   const bal = computeBalances(memberRows, rawEntries, rawPayments);
   const activity = all('SELECT id, member_id, text, created_at FROM activity WHERE household_id=? ORDER BY id DESC LIMIT 25', hid)
     .map((a) => ({ id: a.id, memberId: a.member_id, text: a.text, at: a.created_at }));
+  const sessionCount = get('SELECT COUNT(*) c FROM sessions WHERE member_id=?', member.id).c;
 
   return {
     app: { name: APP_NAME }, categories: CATEGORIES, me: pubMember(member), household,
-    members: memberRows.map(pubMember), month, today,
+    members: memberRows.map(pubMember), month, today, sessionCount,
     totals: { ...totals, overdueCount: overdue.length, overdueAmount: overdue.reduce((s, e) => s + e.remaining, 0) },
     trend, contributions, entries, open: open.slice(0, 30), payments,
     balances: bal.balances, suggestions: bal.suggestions, activity,
@@ -298,8 +346,8 @@ route('POST', /^\/api\/households$/, (req, body, _m, ctx) => {
   return tx(() => {
     const hid = uid(), mid = uid(), t = nowIso();
     run('INSERT INTO households(id,name,currency,created_at) VALUES (?,?,?,?)', hid, hname, currency, t);
-    run(`INSERT INTO members(id,household_id,name,avatar,role,created_at) VALUES (?,?,?,?, 'admin', ?)`, mid, hid, name, avatar, t);
-    const token = createSession(mid);
+    run(`INSERT INTO members(id,household_id,name,avatar,role,can_expense,can_bill,can_payment,created_at) VALUES (?,?,?,?, 'admin', 1,1,1, ?)`, mid, hid, name, avatar, t);
+    const token = createSession(mid, req);
     run('INSERT INTO activity(household_id,member_id,text,created_at) VALUES (?,?,?,?)', hid, mid, `${name} created the household`, t);
     return { token };
   });
@@ -330,9 +378,11 @@ route('POST', /^\/api\/join$/, (req, body, _m, ctx) => {
     const inv = findInvite(body.token);
     if (!inv) throw new HttpError(404, 'This invitation link is invalid, expired or has been revoked.');
     const mid = uid();
-    run('INSERT INTO members(id,household_id,name,avatar,role,created_at) VALUES (?,?,?,?,?,?)', mid, inv.household_id, name, avatar, inv.role, nowIso());
+    const adm = inv.role === 'admin' ? 1 : 0;
+    run('INSERT INTO members(id,household_id,name,avatar,role,can_expense,can_bill,can_payment,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+      mid, inv.household_id, name, avatar, inv.role, adm, adm, adm, nowIso());
     run('UPDATE invites SET uses = uses + 1 WHERE id=?', inv.id);
-    const token = createSession(mid);
+    const token = createSession(mid, req);
     const m = get('SELECT * FROM members WHERE id=?', mid);
     logActivity(m, `${name} joined the household`);
     return { token };
@@ -341,25 +391,57 @@ route('POST', /^\/api\/join$/, (req, body, _m, ctx) => {
 
 route('POST', /^\/api\/device-login$/, (req, body, _m, ctx) => {
   limit('dev:' + ctx.ip, 20, 600e3);
-  if (typeof body.token !== 'string') throw new HttpError(400, 'Missing code');
+  if (typeof body.token !== 'string' || !body.token.trim()) throw new HttpError(400, 'Missing code');
+  const raw = body.token.trim();
+  const codeNorm = normCode(raw);
   return tx(() => {
-    const l = get(`SELECT * FROM device_links WHERE token_hash=? AND used_at IS NULL AND expires_at > ?`, sha(body.token), nowIso());
-    if (!l) throw new HttpError(404, 'This sign-in link is invalid, expired or already used.');
+    const l = get(`SELECT * FROM device_links WHERE (token_hash=? OR (code_hash IS NOT NULL AND code_hash=?)) AND used_at IS NULL AND expires_at > ?`,
+      sha(raw), sha(codeNorm), nowIso());
+    if (!l) throw new HttpError(404, 'This sign-in link or code is invalid, expired or already used.');
     const m = get('SELECT * FROM members WHERE id=? AND removed_at IS NULL', l.member_id);
     if (!m) throw new HttpError(404, 'This sign-in link is no longer valid.');
     run('UPDATE device_links SET used_at=? WHERE token_hash=?', nowIso(), l.token_hash);
-    return { token: createSession(m.id) };
+    if (l.replace_sessions) {
+      run('DELETE FROM sessions WHERE member_id=?', m.id);
+      closeStreams(m.id);
+    }
+    return { token: createSession(m.id, req) };
   });
 }, { public: true });
 
 route('POST', /^\/api\/device-link$/, (req, body, m) => {
   const token = newToken();
-  run('INSERT INTO device_links(token_hash, member_id, expires_at) VALUES (?,?,?)', sha(token), m.id, new Date(Date.now() + 15 * 60e3).toISOString());
-  return { token, expiresInMinutes: 15 };
+  const code = newPairCode();
+  const replace = body.singleDevice ? 1 : 0;
+  run('INSERT INTO device_links(token_hash, member_id, expires_at, code_hash, replace_sessions) VALUES (?,?,?,?,?)',
+    sha(token), m.id, new Date(Date.now() + 15 * 60e3).toISOString(), sha(normCode(code)), replace);
+  return { token, code, expiresInMinutes: 15, singleDevice: !!replace };
+});
+
+route('GET', /^\/api\/sessions$/, (req, body, m) => {
+  return all('SELECT token_hash, device_label, created_at, last_seen_at FROM sessions WHERE member_id=? ORDER BY COALESCE(last_seen_at, created_at) DESC', m.id)
+    .map((s) => ({ id: s.token_hash.slice(0, 16), deviceLabel: s.device_label || 'Browser session',
+                   createdAt: s.created_at, lastSeenAt: s.last_seen_at || s.created_at, current: s.token_hash === m.session_hash }));
+});
+
+route('DELETE', /^\/api\/sessions\/([\w-]+)$/, (req, body, m, ctx) => {
+  const rows = all('SELECT token_hash FROM sessions WHERE member_id=?', m.id);
+  const target = rows.find((r) => r.token_hash.startsWith(ctx.params[0]));
+  if (!target) throw new HttpError(404, 'Device session not found');
+  run('DELETE FROM sessions WHERE token_hash=?', target.token_hash);
+  closeSessionStream(target.token_hash);
+  return { ok: true };
+});
+
+route('POST', /^\/api\/sessions\/revoke-others$/, (req, body, m) => {
+  run('DELETE FROM sessions WHERE member_id=? AND token_hash!=?', m.id, m.session_hash);
+  closeStreams(m.id, m.session_hash);
+  return { ok: true };
 });
 
 route('POST', /^\/api\/logout$/, (req, body, m) => {
-  run('DELETE FROM sessions WHERE token_hash=?', sha(/^Bearer (\S+)$/.exec(req.headers.authorization)[1]));
+  run('DELETE FROM sessions WHERE token_hash=?', m.session_hash);
+  closeSessionStream(m.session_hash);
   return { ok: true };
 });
 
@@ -370,7 +452,7 @@ route('GET', /^\/api\/state$/, (req, body, m, ctx) => {
 });
 
 route('POST', /^\/api\/stream-ticket$/, (req, body, m) => {
-  const t = newToken(); tickets.set(t, { memberId: m.id, householdId: m.household_id, exp: Date.now() + 60e3 });
+  const t = newToken(); tickets.set(t, { memberId: m.id, householdId: m.household_id, sessionHash: m.session_hash, exp: Date.now() + 60e3 });
   return { ticket: t };
 });
 
@@ -409,10 +491,22 @@ route('PATCH', /^\/api\/members\/([\w-]+)$/, (req, body, m, ctx) => {
     if (t.role === 'admin' && body.role === 'member' && activeAdmins(m.household_id) <= 1) throw new HttpError(400, 'The household needs at least one admin');
     role = body.role;
   }
-  const f = (k, cur) => (body[k] !== undefined ? bool(body[k]) : cur);
-  run('UPDATE members SET role=?, can_expense=?, can_bill=?, can_payment=? WHERE id=?', role,
-    f('canExpense', t.can_expense), f('canBill', t.can_bill), f('canPayment', t.can_payment), t.id);
-  logActivity(m, `${m.name} updated permissions for ${t.name}`);
+  const adm = role === 'admin' ? 1 : 0;
+  run('UPDATE members SET role=?, can_expense=?, can_bill=?, can_payment=? WHERE id=?', role, adm, adm, adm, t.id);
+  logActivity(m, `${m.name} updated role for ${t.name} to ${role}`);
+  return { ok: true };
+});
+
+route('POST', /^\/api\/members\/([\w-]+)\/transfer-admin$/, (req, body, m, ctx) => {
+  needAdmin(m);
+  const t = get('SELECT * FROM members WHERE id=? AND household_id=? AND removed_at IS NULL', ctx.params[0], m.household_id);
+  if (!t) throw new HttpError(404, 'Member not found');
+  if (t.id === m.id) throw new HttpError(400, 'You are already an admin');
+  tx(() => {
+    run("UPDATE members SET role='admin', can_expense=1, can_bill=1, can_payment=1 WHERE id=?", t.id);
+    run("UPDATE members SET role='member', can_expense=0, can_bill=0, can_payment=0 WHERE id=?", m.id);
+  });
+  logActivity(m, `${m.name} switched admin role to ${t.name}`);
   return { ok: true };
 });
 
@@ -478,8 +572,8 @@ function entryInput(body, m, partial = null) {
   };
 }
 route('POST', /^\/api\/entries$/, (req, body, m) => {
+  needAdmin(m);
   const e = entryInput(body, m);
-  if (!isAdmin(m) && !(e.type === 'bill' ? m.can_bill : m.can_expense)) throw new HttpError(403, `You don't have permission to add ${e.type === 'bill' ? 'bills' : 'expenses'}`);
   const split = parseSplit(body.split, m.household_id);
   return tx(() => {
     const id = uid(), t = nowIso();
@@ -489,8 +583,6 @@ route('POST', /^\/api\/entries$/, (req, body, m) => {
     if (body.paidBy) {
       const payer = get('SELECT * FROM members WHERE id=? AND household_id=? AND removed_at IS NULL', body.paidBy, m.household_id);
       if (!payer) throw new HttpError(400, 'Unknown payer');
-      if (!isAdmin(m) && payer.id !== m.id) throw new HttpError(403, 'You can only record payments made by yourself');
-      if (!isAdmin(m) && !m.can_payment) throw new HttpError(403, "You don't have permission to record payments");
       const paid = body.paidAmount == null || body.paidAmount === '' ? e.amount : toCents(body.paidAmount, 'Paid amount');
       if (paid > e.amount) throw new HttpError(400, 'Paid amount is more than the total');
       run('INSERT INTO payments(id,household_id,expense_id,payer_id,amount_cents,paid_on,created_by,created_at) VALUES (?,?,?,?,?,?,?,?)',
@@ -501,9 +593,9 @@ route('POST', /^\/api\/entries$/, (req, body, m) => {
   });
 });
 function ownEntry(m, id) {
+  needAdmin(m);
   const e = get('SELECT * FROM entries WHERE id=? AND household_id=?', id, m.household_id);
   if (!e) throw new HttpError(404, 'Entry not found');
-  if (!isAdmin(m) && e.created_by !== m.id) throw new HttpError(403, 'Only the person who added this (or an admin) can change it');
   return e;
 }
 route('PATCH', /^\/api\/entries\/([\w-]+)$/, (req, body, m, ctx) => {
@@ -524,14 +616,43 @@ route('DELETE', /^\/api\/entries\/([\w-]+)$/, (req, body, m, ctx) => {
   return { ok: true };
 });
 
-/* payments */
-route('POST', /^\/api\/payments$/, (req, body, m) => {
-  if (!isAdmin(m) && !m.can_payment) throw new HttpError(403, "You don't have permission to record payments");
+route('POST', /^\/api\/entries\/([\w-]+)\/mark-paid$/, (req, body, m, ctx) => {
+  const e = ownEntry(m, ctx.params[0]);
   const hid = m.household_id;
   const payerId = body.payer || m.id;
   const payer = get('SELECT * FROM members WHERE id=? AND household_id=? AND removed_at IS NULL', payerId, hid);
   if (!payer) throw new HttpError(400, 'Unknown payer');
-  if (!isAdmin(m) && payer.id !== m.id) throw new HttpError(403, 'You can only record payments made by yourself');
+  const paid = get('SELECT COALESCE(SUM(amount_cents),0) s FROM payments WHERE expense_id=?', e.id).s;
+  const remaining = e.amount_cents - paid;
+  if (remaining <= 0) throw new HttpError(400, 'This entry is already paid');
+  const amount = body.amount == null || body.amount === '' ? remaining : toCents(body.amount);
+  if (amount > remaining) throw new HttpError(400, `That's more than what's left to pay (${money(hid, remaining)})`);
+  const date = body.date ? dateStr(body.date, 'Date') : e.entry_date;
+  const note = optStr(body.note, 'Note', 200);
+  run('INSERT INTO payments(id,household_id,expense_id,payer_id,amount_cents,paid_on,note,created_by,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+    uid(), hid, e.id, payer.id, amount, date, note, m.id, nowIso());
+  logActivity(m, `${payer.name} paid ${money(hid, amount)} for ${e.title}`);
+  return { ok: true };
+});
+
+route('POST', /^\/api\/entries\/([\w-]+)\/mark-unpaid$/, (req, body, m, ctx) => {
+  const e = ownEntry(m, ctx.params[0]);
+  const hid = m.household_id;
+  const r = body.paymentId
+    ? run('DELETE FROM payments WHERE id=? AND expense_id=? AND household_id=?', body.paymentId, e.id, hid)
+    : run('DELETE FROM payments WHERE expense_id=? AND household_id=?', e.id, hid);
+  if (!r.changes) throw new HttpError(400, 'This entry has no recorded payment to undo');
+  logActivity(m, `${m.name} marked ${e.title} as unpaid`);
+  return { ok: true };
+});
+
+/* payments */
+route('POST', /^\/api\/payments$/, (req, body, m) => {
+  needAdmin(m);
+  const hid = m.household_id;
+  const payerId = body.payer || m.id;
+  const payer = get('SELECT * FROM members WHERE id=? AND household_id=? AND removed_at IS NULL', payerId, hid);
+  if (!payer) throw new HttpError(400, 'Unknown payer');
   const amount = toCents(body.amount);
   const date = dateStr(body.date, 'Date');
   const note = optStr(body.note, 'Note', 200);
@@ -555,11 +676,11 @@ route('POST', /^\/api\/payments$/, (req, body, m) => {
   });
 });
 route('DELETE', /^\/api\/payments\/([\w-]+)$/, (req, body, m, ctx) => {
+  needAdmin(m);
   const p = get('SELECT * FROM payments WHERE id=? AND household_id=?', ctx.params[0], m.household_id);
   if (!p) throw new HttpError(404, 'Payment not found');
-  if (!isAdmin(m) && p.created_by !== m.id) throw new HttpError(403, 'Only the person who recorded this (or an admin) can delete it');
   run('DELETE FROM payments WHERE id=?', p.id);
-  logActivity(m, `${m.name} deleted a ${money(m.household_id, p.amount_cents)} payment`);
+  logActivity(m, `${m.name} marked a ${money(m.household_id, p.amount_cents)} payment as unpaid`);
   return { ok: true };
 });
 
@@ -578,8 +699,8 @@ route('GET', /^\/api\/export\.csv$/, (req, body, m, ctx) => {
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
 const SEC = {
-  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-  'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'",
+  'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
 };
 
@@ -631,7 +752,7 @@ const server = http.createServer(async (req, res) => {
       tickets.delete(url.searchParams.get('ticket'));
       res.writeHead(200, { ...SEC, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
       res.write('retry: 3000\n\n');
-      const c = { res, memberId: t.memberId };
+      const c = { res, memberId: t.memberId, sessionHash: t.sessionHash };
       if (!streams.has(t.householdId)) streams.set(t.householdId, new Set());
       streams.get(t.householdId).add(c);
       req.on('close', () => streams.get(t.householdId)?.delete(c));

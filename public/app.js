@@ -1,5 +1,5 @@
 'use strict';
-/* HomeLedger frontend — vanilla JS, no build step, CSP-safe (no innerHTML, no inline styles in markup). */
+/* HomeLedger frontend — vanilla JS, no build step, CSP-safe (no innerHTML, no inline scripts). */
 (() => {
 const SVGNS = 'http://www.w3.org/2000/svg';
 const SVG_TAGS = new Set(['svg', 'path', 'circle', 'rect', 'g', 'line', 'text', 'title']);
@@ -35,6 +35,11 @@ const ICONS = {
   download: ['M12 4v11', 'M7 11l5 5 5-5', 'M5 20h14'], logout: ['M9 4H5v16h4', 'M16 8l4 4-4 4', 'M20 12H9'],
   left: ['M15 5l-7 7 7 7'], right: ['M9 5l7 7-7 7'], camera: ['M4 8h3l2-3h6l2 3h3v11H4z', 'c:12,13.5,3.5'], check: ['M5 12l5 5 9-10'],
   repeat: ['M17 2l4 4-4 4', 'M3 11V9a3 3 0 0 1 3-3h15', 'M7 22l-4-4 4-4', 'M21 13v2a3 3 0 0 1-3 3H3'],
+  sun: ['c:12,12,4', 'M12 2v2', 'M12 20v2', 'M4.93 4.93l1.41 1.41', 'M17.66 17.66l1.41 1.41', 'M2 12h2', 'M20 12h2', 'M4.93 19.07l1.41-1.41', 'M17.66 6.34l1.41-1.41'],
+  moon: ['M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z'],
+  laptop: ['M4 5h16a1 1 0 0 1 1 1v10H3V6a1 1 0 0 1 1-1z', 'M2 19h20'],
+  shield: ['M12 2l7 4v6c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-4z'],
+  undo: ['M9 14L4 9l5-5', 'M4 9h10a6 6 0 0 1 0 12h-3'],
 };
 function icon(name, cls = 'ico') {
   const svg = h('svg', { class: cls, viewBox: '0 0 24 24', 'aria-hidden': 'true' });
@@ -54,11 +59,63 @@ const CURRENCIES = [['USD', 'US dollar'], ['EUR', 'Euro'], ['GBP', 'British poun
   ['DKK', 'Danish krone'], ['TRY', 'Turkish lira'], ['ZAR', 'South African rand'], ['NGN', 'Nigerian naira'], ['KES', 'Kenyan shilling'], ['EGP', 'Egyptian pound'],
   ['BRL', 'Brazilian real'], ['MXN', 'Mexican peso']];
 
-/* ───────── state ───────── */
+/* ───────── state & theme ───────── */
 const ls = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} }, del: (k) => { try { localStorage.removeItem(k); } catch {} } };
 let token = ls.get('hl_token');
-const S = { data: null, month: null, page: 'dashboard', filters: { q: '', cat: 'all', status: 'all' }, live: false, config: { appName: 'HomeLedger' } };
+let theme = ls.get('hl_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+function applyTheme(t) {
+  theme = t; ls.set('hl_theme', t);
+  document.documentElement.setAttribute('data-theme', t);
+}
+applyTheme(theme);
+
+const S = { data: null, month: null, page: 'dashboard', filters: { q: '', cat: 'all', status: 'all' }, live: false, config: { appName: 'HomeLedger' }, demoPaid: [true, false, true] };
 let es = null, refreshTimer = null, retryTimer = null;
+const REDUCED_MOTION = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ───────── 3D tilt + kinetic numbers + scroll rail ───────── */
+function tilt3d(el, strength = 6) {
+  if (REDUCED_MOTION() || !matchMedia('(pointer: fine)').matches) return el;
+  el.classList.add('tilt-3d');
+  el.addEventListener('pointermove', (e) => {
+    const r = el.getBoundingClientRect();
+    const px = (e.clientX - r.left) / Math.max(1, r.width);
+    const py = (e.clientY - r.top) / Math.max(1, r.height);
+    const rx = ((0.5 - py) * strength).toFixed(2) + 'deg';
+    const ry = ((px - 0.5) * strength).toFixed(2) + 'deg';
+    el.style.setProperty('--rx', rx);
+    el.style.setProperty('--ry', ry);
+    el.style.setProperty('--gx', (px * 100).toFixed(1) + '%');
+    el.style.setProperty('--gy', (py * 100).toFixed(1) + '%');
+  });
+  el.addEventListener('pointerleave', () => {
+    el.style.setProperty('--rx', '0deg');
+    el.style.setProperty('--ry', '0deg');
+  });
+  return el;
+}
+
+function kineticMoney(el, cents) {
+  if (REDUCED_MOTION() || !cents) { el.textContent = money(cents); return el; }
+  const start = performance.now();
+  const dur = 220;
+  el.textContent = money(0);
+  const step = (now) => {
+    const p = Math.min(1, (now - start) / dur);
+    const eased = 1 - Math.pow(1 - p, 3);
+    el.textContent = money(Math.round(cents * eased));
+    if (p < 1) requestAnimationFrame(step);
+    else el.textContent = money(cents);
+  };
+  requestAnimationFrame(step);
+  return el;
+}
+
+function updateScrollRail() {
+  const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+  const p = Math.min(1, Math.max(0, window.scrollY / max));
+  document.documentElement.style.setProperty('--scroll-p', p.toFixed(4));
+}
 
 /* ───────── date / money helpers ───────── */
 const pad = (n) => String(n).padStart(2, '0');
@@ -87,20 +144,21 @@ function emptyState(ic, text, ctaLabel, onClick) {
   return h('div', { class: 'empty' }, h('span', { class: 'empty-ico' }, icon(ic)), h('div', null, text), ctaLabel ? h('button', { class: 'btn sm primary', onclick: onClick }, ctaLabel) : null);
 }
 
-/* ───────── data accessors ───────── */
+/* ───────── data accessors (strict admin-only writes) ───────── */
 const D = () => S.data;
 const memberById = (id) => D().members.find((m) => m.id === id) || { id: id || '?', name: 'Someone', removed: true };
 const activeMembers = () => D().members.filter((m) => !m.removed);
+const adminNames = () => activeMembers().filter((m) => m.role === 'admin').map((m) => m.name);
 const isAdmin = () => D().me.role === 'admin';
-const canAdd = (type) => isAdmin() || (type === 'bill' ? D().me.canBill : D().me.canExpense);
-const canPay = () => isAdmin() || D().me.canPayment;
-const canEdit = (e) => isAdmin() || e.createdBy === D().me.id;
+const canAdd = () => isAdmin();
+const canPay = () => isAdmin();
+const canEdit = () => isAdmin();
 const initials = (n) => n.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?';
 function avatar(m, size = '') {
   const cls = 'avatar' + (size ? ' ' + size : '');
-  if (m.avatar) return h('img', { class: cls, src: m.avatar, alt: '' });
+  if (m.avatar) return h('img', { class: cls, src: m.avatar, alt: m.name || '', referrerpolicy: 'no-referrer' });
   const hue = [...String(m.id)].reduce((a, c) => a + c.charCodeAt(0), 0) % 360;
-  return h('span', { class: cls, style: { background: `hsl(${hue} 42% 40%)` }, 'aria-hidden': 'true' }, initials(m.name));
+  return h('span', { class: cls, style: { background: `hsl(${hue} 52% 38%)` }, 'aria-hidden': 'true' }, initials(m.name));
 }
 
 /* ───────── network ───────── */
@@ -183,7 +241,7 @@ function segControl(options, value, onChange) {
 }
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); toast('Copied to clipboard'); }
-  catch { const ta = h('textarea', { value: t, style: { position: 'fixed', opacity: '0' } }); document.body.append(ta); ta.select(); try { document.execCommand('copy'); toast('Copied to clipboard'); } catch { toast('Select the link and copy it manually'); } ta.remove(); }
+  catch { const ta = h('textarea', { value: t, style: { position: 'fixed', opacity: '0' } }); document.body.append(ta); ta.select(); try { document.execCommand('copy'); toast('Copied to clipboard'); } catch { toast('Select and copy manually'); } ta.remove(); }
 }
 function linkBox(url) {
   return h('div', { class: 'stack gap-s' }, h('div', { class: 'linkbox' }, h('code', null, url), h('button', { class: 'btn sm', onclick: () => copyText(url) }, icon('copy'), 'Copy')),
@@ -214,7 +272,7 @@ function avatarPicker(name0, avatar0) {
   const holder = h('div');
   const draw = () => holder.replaceChildren(avatar({ id: 'p' + name, name: name || '?', avatar: value }, 'l'));
   const file = h('input', { type: 'file', accept: 'image/*', class: 'hidden', onchange: async (e) => { const f = e.target.files[0]; if (!f) return; try { value = await readAvatar(f); draw(); } catch (err) { toast(err.message); } } });
-  const el = h('div', { class: 'avatar-pick' }, holder, h('div', { class: 'stack gap-s' },
+  const el = h('div', { class: 'avatar-pick' }, holder, h('div', { class: 'row wrap' },
     h('button', { type: 'button', class: 'btn sm', onclick: () => file.click() }, icon('camera'), 'Add photo'),
     h('button', { type: 'button', class: 'btn sm ghost', onclick: () => { value = null; draw(); } }, 'Remove'), file));
   draw();
@@ -225,20 +283,67 @@ function currencySelect(value) {
   return h('select', { value }, list.map(([c, n]) => h('option', { value: c }, `${c} — ${n}`)));
 }
 
-/* ───────── auth screens ───────── */
+/* ───────── auth / interactive collage landing ───────── */
 function brand() { return h('div', { class: 'brand' }, h('span', { class: 'brand-mark' }, icon('home')), S.config.appName); }
+function themeButton(compactBtn = false) {
+  return h('button', {
+    type: 'button',
+    class: compactBtn ? 'btn sm icon' : 'btn sm',
+    title: theme === 'dark' ? 'Switch to light paper theme' : 'Switch to dark ink theme',
+    'aria-label': theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme',
+    onclick: () => { applyTheme(theme === 'dark' ? 'light' : 'dark'); if (S.data) renderApp(); else route(); },
+  }, icon(theme === 'dark' ? 'sun' : 'moon'), compactBtn ? null : (theme === 'dark' ? 'Light theme' : 'Dark theme'));
+}
+
+function landingCollage() {
+  const demoItems = [
+    { cat: 'Electricity', meta: 'Split 3 ways · Due Nov 15', amt: '$84.00' },
+    { cat: 'Weekly groceries', meta: 'Paid by Amina · Split 3 ways', amt: '$62.50' },
+    { cat: 'Fiber internet', meta: 'Monthly bill · Auto-split', amt: '$45.00' },
+  ];
+  const stage = h('div', { class: 'collage-stage' });
+  const drawSlips = () => {
+    const slips = demoItems.map((it, idx) => {
+      const paid = S.demoPaid[idx];
+      return h('div', {
+        class: 'collage-slip',
+        role: 'button',
+        tabindex: '0',
+        onclick: () => { S.demoPaid[idx] = !S.demoPaid[idx]; drawSlips(); },
+        onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); S.demoPaid[idx] = !S.demoPaid[idx]; drawSlips(); } },
+      },
+      h('div', null,
+        h('div', { style: { fontWeight: '800', fontSize: '14.5px' } }, it.cat),
+        h('div', { class: 'tiny', style: { opacity: '0.72' } }, it.meta)),
+      h('div', { class: 'row gap-s' },
+        h('span', { class: 'num', style: { fontWeight: '700' } }, it.amt),
+        h('span', { class: 'stamp ' + (paid ? 'good' : 'warn') }, paid ? 'Paid' : 'Pending')));
+    });
+    const paidCount = S.demoPaid.filter(Boolean).length;
+    stage.replaceChildren(...slips,
+      h('div', { class: 'collage-demo-bar' },
+        h('span', null, 'Tap any slip to toggle paid / unpaid'),
+        h('span', { class: 'num' }, `${paidCount}/3 settled`)));
+  };
+  drawSlips();
+  return tilt3d(stage, 4);
+}
+
 function landingShell(form) {
   return h('div', { class: 'landing' }, h('div', { class: 'landing-card' },
-    h('div', { class: 'landing-hero' }, brand(),
-      h('h1', null, 'Everything your household spends, in one place.'),
-      h('p', null, 'Track bills, groceries and shared costs together. Everyone sees the same live numbers.'),
-      h('ul', null, h('li', null, 'Invite housemates with a private link'), h('li', null, 'See what is paid and what is still pending'), h('li', null, 'Split costs and settle up, no spreadsheet'))),
+    h('div', { class: 'landing-hero' },
+      h('div', { class: 'row between' }, brand(), themeButton(true)),
+      h('div', { class: 'stack' },
+        h('h1', { class: 'kinetic-head' }, 'House bills & shared money, minus the spreadsheet.'),
+        h('p', null, 'One admin enters expenses, marks who paid or did not pay, and everyone in the house views live balances across devices.')),
+      landingCollage()),
     form));
 }
+
 function renderLanding(tab = 'create') {
   closeLive(); document.title = S.config.appName;
   const root = $('#root');
-  const tabs = segControl([['create', 'Create a household'], ['link', 'I have a link']], tab, (v) => renderLanding(v));
+  const tabs = segControl([['create', 'Create household'], ['link', 'I have a link or code']], tab, (v) => renderLanding(v));
   let form;
   if (tab === 'create') {
     const hn = h('input', { type: 'text', maxlength: 60, placeholder: 'e.g. Rose Villa', required: true, autocomplete: 'off' });
@@ -250,20 +355,35 @@ function renderLanding(tab = 'create') {
       const r = await api('/households', { method: 'POST', public: true, body: { householdName: hn.value, name: nm.value, currency: cur.value, avatar: pick.value } });
       startSession(r.token);
     }); } },
-      tabs.el, h('h2', null, 'Start your household'), field('Household name', hn), field('Your name', nm), pick.el,
-      field('Currency', cur), err, btn, h('p', { class: 'tiny faint' }, 'You will be the admin. Invite the others with a private link once you are in.'));
+      tabs.el, h('h2', { class: 'kinetic-head' }, 'Start your household'), field('Household name', hn), field('Your name', nm), pick.el,
+      field('Currency', cur), err, btn, h('p', { class: 'tiny faint' }, 'You will be the household admin. Invite housemates with a private view-only link or switch admin anytime.'));
   } else {
-    const inp = h('input', { type: 'text', placeholder: 'Paste your invite or sign-in link', autocomplete: 'off' });
+    const inp = h('input', { type: 'text', placeholder: 'Paste invite link, device link, or 8-char code', autocomplete: 'off' });
     const err = h('div', { class: 'err hidden' });
-    form = h('form', { class: 'landing-form', onsubmit: (e) => { e.preventDefault();
-      const m = /#\/(join|device)\/([\w-]+)/.exec(inp.value) || (/^[\w-]{20,}$/.test(inp.value.trim()) ? [0, 'join', inp.value.trim()] : null);
-      if (!m) { err.textContent = 'That does not look like an invitation or sign-in link.'; err.classList.remove('hidden'); return; }
-      location.hash = `#/${m[1]}/${m[2]}`; } },
-      tabs.el, h('h2', null, 'Join or sign in'), h('p', { class: 'muted' }, 'Open the invitation link an admin shared with you, or paste it here. To use a household on a new device, generate a sign-in link from the Household page on a device that is already signed in.'),
-      inp, err, h('button', { class: 'btn primary', type: 'submit' }, 'Continue'));
+    const btn = h('button', { class: 'btn primary', type: 'submit' }, 'Continue');
+    form = h('form', { class: 'landing-form', onsubmit: (e) => {
+      e.preventDefault();
+      const raw = inp.value.trim();
+      const m = /#\/(join|device)\/([\w-]+)/.exec(raw);
+      if (m) { location.hash = `#/${m[1]}/${m[2]}`; return; }
+      if (/^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$/.test(raw)) {
+        withBusy(btn, err, async () => {
+          const r = await api('/device-login', { method: 'POST', public: true, body: { token: raw } });
+          startSession(r.token);
+        });
+        return;
+      }
+      if (/^[\w-]{20,}$/.test(raw)) { location.hash = `#/join/${raw}`; return; }
+      err.textContent = 'Enter a valid invitation link, device sign-in link, or 8-character pairing code.';
+      err.classList.remove('hidden');
+    } },
+      tabs.el, h('h2', { class: 'kinetic-head' }, 'Join or sign in'),
+      h('p', { class: 'muted small' }, 'Paste an invitation link from your admin, or enter a one-time link or 8-character code from another signed-in device.'),
+      inp, err, btn);
   }
   root.replaceChildren(landingShell(form));
 }
+
 function startSession(t) { token = t; ls.set('hl_token', t); S.data = null; S.month = curMonth(); history.replaceState(null, '', '#/dashboard'); route(); }
 function signOutLocal(msg) {
   token = null; ls.del('hl_token'); S.data = null; closeLive();
@@ -288,7 +408,8 @@ async function renderJoin(inviteToken) {
     const r = await api('/join', { method: 'POST', public: true, body: { token: inviteToken, name: nm.value, avatar: pick.value } });
     startSession(r.token);
   }); } },
-    h('h2', null, `You're invited to ${prev.householdName}`), h('p', { class: 'muted' }, `You'll join as ${prev.role === 'admin' ? 'an admin' : 'a member'} and see the shared household dashboard.`),
+    h('h2', { class: 'kinetic-head' }, `You're invited to ${prev.householdName}`),
+    h('p', { class: 'muted small' }, prev.role === 'admin' ? 'You will join as an admin and can add, edit, and mark payments.' : 'You will join with view-only access. Only the household admin adds or edits entries.'),
     field('Your name', nm), pick.el, err, btn, token ? h('a', { class: 'btn ghost', href: '#/dashboard' }, 'Cancel') : null);
   root.replaceChildren(landingShell(form));
 }
@@ -304,12 +425,21 @@ function shell(content) {
   const nav = () => PAGES.map(([id, label, ic]) => h('a', { href: '#/' + id, 'aria-current': S.page === id ? 'page' : null }, icon(ic), label));
   const me = D().me;
   return h('div', { class: 'app' },
-    h('aside', { class: 'side' }, brand(), h('nav', { class: 'nav', 'aria-label': 'Main' }, nav()),
-      h('button', { class: 'me-box', onclick: openProfile }, avatar(me), h('div', { class: 'grow' }, h('div', { style: { fontWeight: '650' } }, me.name), h('div', { class: 'tiny faint' }, me.role === 'admin' ? 'Admin' : 'Member')))),
+    h('div', { class: 'scroll-rail', 'aria-hidden': 'true' }, h('i')),
+    h('aside', { class: 'side' },
+      brand(),
+      h('nav', { class: 'nav', 'aria-label': 'Main' }, nav()),
+      h('div', { class: 'side-tools' },
+        themeButton(false),
+        h('button', { class: 'me-box', onclick: openProfile },
+          avatar(me),
+          h('div', { class: 'grow' },
+            h('div', { style: { fontWeight: '700', fontSize: '14px' } }, me.name),
+            h('div', { class: 'tiny faint' }, me.role === 'admin' ? 'Admin' : 'View-only member'))))),
     h('main', { class: 'main' }, content),
     h('nav', { class: 'bottomnav', 'aria-label': 'Main' }, nav()),
-    (S.page === 'dashboard' || S.page === 'expenses') && (canAdd('expense') || canAdd('bill'))
-      ? h('button', { class: 'fab', 'aria-label': 'Add expense', onclick: () => openEntryModal({ type: canAdd('expense') ? 'expense' : 'bill' }) }, icon('plus')) : null);
+    (S.page === 'dashboard' || S.page === 'expenses') && isAdmin()
+      ? h('button', { class: 'fab', 'aria-label': 'Add expense', onclick: () => openEntryModal({ type: 'expense' }) }, icon('plus')) : null);
 }
 function liveDot() { return h('span', { class: 'live' + (S.live ? ' on' : '') }, h('i'), S.live ? 'Live' : 'Offline'); }
 function monthNav() {
@@ -321,9 +451,23 @@ function monthNav() {
 }
 async function setMonth(m) { S.month = m; await refresh(); }
 function topbar(title, sub, ...actions) {
-  return h('div', { class: 'topbar' }, h('div', null, h('h1', null, title), sub && h('div', { class: 'muted small' }, sub)),
+  return h('div', { class: 'topbar' },
+    h('div', null, h('h1', { class: 'kinetic-head' }, title), sub && h('div', { class: 'muted small' }, sub)),
     h('div', { class: 'row wrap' }, liveDot(), ...actions));
 }
+function roleNotice() {
+  if (isAdmin()) return null;
+  const admins = adminNames();
+  return h('div', { class: 'role-note' },
+    h('span', null, `View-only access · Managed by ${admins.length ? admins.join(', ') : 'household admin'}. Only the admin can add, edit, or mark payments.`),
+    h('a', { class: 'small', href: '#/household' }, 'Devices & account'));
+}
+function chapterHead(num, title, sub, action) {
+  return h('div', { class: 'chapter-head' },
+    h('div', null, h('span', { class: 'chapter-num' }, num), h('span', { class: 'chapter-title' }, title), sub ? h('span', { class: 'chapter-sub', style: { marginLeft: '10px' } }, sub) : null),
+    action || null);
+}
+
 function renderApp() {
   if (!S.data) return;
   const y = window.scrollY;
@@ -334,44 +478,97 @@ function renderApp() {
   $('#root').replaceChildren(shell(content));
   document.title = `${D().household.name} · ${S.config.appName}`;
   window.scrollTo(0, y);
+  updateScrollRail();
   if (keep) { const q = $('#q'); if (q) { q.focus(); try { q.setSelectionRange(keep.start, keep.end); } catch {} } }
-  if (S.page === 'household' && isAdmin()) loadInvites();
+  if (S.page === 'household') {
+    if (isAdmin()) loadInvites();
+    loadSessions();
+  }
 }
 
 /* ───────── dashboard ───────── */
 function catTile(c, cls = 'tile') { return h('span', { class: `${cls} bg-${c}` }, icon(CAT[c].icon)); }
+function payerNames(e) {
+  if (!e.payers || !e.payers.length) return '';
+  const names = [...new Set(e.payers.map((p) => memberById(p.memberId).name))];
+  return names.join(', ');
+}
+
 function pageDashboard() {
   const d = D(), t = d.totals, pct = t.total ? Math.round((t.paid / t.total) * 100) : 0;
-  const addBtns = [h('button', { class: 'btn primary', onclick: () => openEntryModal({ type: 'expense' }) }, icon('plus'), 'Add expense'),
-    h('button', { class: 'btn', onclick: () => openEntryModal({ type: 'bill' }) }, icon('plus'), 'Add bill')];
+  const addBtns = isAdmin() ? h('div', { class: 'row wrap add-row' },
+    h('button', { class: 'btn primary', onclick: () => openEntryModal({ type: 'expense' }) }, icon('plus'), 'Add expense'),
+    h('button', { class: 'btn', onclick: () => openEntryModal({ type: 'bill' }) }, icon('plus'), 'Add bill'),
+    h('button', { class: 'btn ghost', onclick: () => openPaymentModal() }, icon('wallet'), 'Record payment')) : null;
+
+  const bigTotal = h('div', { class: 'big num kinetic-num' }, money(t.total));
+  const bigPaid = h('div', { class: 'big num kinetic-num', style: { color: 'var(--good)' } }, money(t.paid));
+  const bigPending = h('div', { class: 'big num kinetic-num', style: { color: t.pending ? 'var(--warn)' : 'var(--ink)' } }, money(t.pending));
+  kineticMoney(bigTotal, t.total);
+  kineticMoney(bigPaid, t.paid);
+  kineticMoney(bigPending, t.pending);
+
+  const heroTotalCard = tilt3d(h('div', { class: 'card primary-card' },
+    h('div', { class: 'kpi-label' }, 'Total household spend · ' + monthLabel(d.month)),
+    bigTotal,
+    h('div', { class: 'progress', style: { marginTop: '14px' }, role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('i', { style: { width: pct + '%' } })),
+    h('div', { class: 'small', style: { marginTop: '8px', fontWeight: '700' } }, `${pct}% paid · ${d.entries.length} ${d.entries.length === 1 ? 'entry' : 'entries'}`)), 5);
+
+  const heroPaidCard = tilt3d(h('div', { class: 'card' },
+    h('div', { class: 'kpi-label' }, 'Total amount paid'),
+    bigPaid,
+    h('div', { class: 'small muted hint', style: { marginTop: '10px' } }, 'Settled payments toward this month')), 5);
+
+  const heroPendCard = tilt3d(h('div', { class: 'card' },
+    h('div', { class: 'kpi-label' }, 'Pending payments'),
+    bigPending,
+    h('div', { class: 'small', style: { marginTop: '10px' } },
+      t.overdueCount ? h('span', { class: 'stamp bad' }, `${t.overdueCount} overdue · ${money(t.overdueAmount)}`) : h('span', { class: 'muted' }, 'Nothing overdue'))), 5);
+
   return h('div', null,
-    topbar(d.household.name, `${greeting()}, ${d.me.name.split(' ')[0]}`, monthNav()),
-    h('div', { class: 'row wrap add-row' }, addBtns),
+    topbar(d.household.name, `${greeting()}, ${d.me.name.split(' ')[0]} · ${d.me.role === 'admin' ? 'Admin ledger' : 'View-only ledger'}`, monthNav()),
+    roleNotice(),
+    addBtns,
     positionBanner(),
-    h('section', { class: 'hero', 'aria-label': 'Summary' },
-      h('div', { class: 'card primary-card' }, h('div', { class: 'kpi-label' }, 'Total household expenses · ' + monthLabel(d.month)),
-        h('div', { class: 'big num' }, money(t.total)),
-        h('div', { class: 'progress', style: { marginTop: '14px' }, role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('i', { style: { width: pct + '%' } })),
-        h('div', { class: 'small', style: { marginTop: '8px', opacity: '.85' } }, `${pct}% paid · ${d.entries.length} ${d.entries.length === 1 ? 'entry' : 'entries'}`)),
-      h('div', { class: 'card' }, h('div', { class: 'kpi-label' }, 'Total amount paid'), h('div', { class: 'big num', style: { color: 'var(--good)' } }, money(t.paid)),
-        h('div', { class: 'small muted hint', style: { marginTop: '10px' } }, 'Recorded payments toward this month’s bills and spending')),
-      h('div', { class: 'card' }, h('div', { class: 'kpi-label' }, 'Pending payments'), h('div', { class: 'big num', style: { color: t.pending ? 'var(--warn)' : 'var(--ink)' } }, money(t.pending)),
-        h('div', { class: 'small', style: { marginTop: '10px' } }, t.overdueCount ? h('span', { class: 'badge bad' }, `${t.overdueCount} overdue · ${money(t.overdueAmount)}`) : h('span', { class: 'muted' }, 'Nothing overdue')))),
+    chapterHead('01.', 'Monthly pulse', monthLabel(d.month)),
+    h('section', { class: 'hero tilt-stage', 'aria-label': 'Summary' }, heroTotalCard, heroPaidCard, heroPendCard),
+    chapterHead('02.', 'Category cut', 'Click a category card to inspect entries'),
     h('section', { class: 'cats', 'aria-label': 'By category' }, d.categories.map((c) => {
       const v = t.byCategory[c]; const share = t.total ? Math.round((v.total / t.total) * 100) : 0;
-      return h('div', { class: 'card cat' }, catTile(c), h('div', { class: 'grow' }, h('div', { class: 'kpi-label' }, c === 'shopping' ? 'Total shopping' : CAT[c].label + (c === 'other' ? ' expenses' : ' bills')),
-        h('div', { class: 'amt num' }, money(v.total)), h('div', { class: 'tiny faint' }, v.total ? `${share}% of month · ${money(v.total - v.paid)} pending` : 'Nothing yet')));
+      const card = h('div', {
+        class: 'card cat',
+        role: 'button',
+        tabindex: '0',
+        onclick: () => { S.filters.cat = c; location.hash = '#/expenses'; },
+        onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); S.filters.cat = c; location.hash = '#/expenses'; } },
+      },
+      catTile(c),
+      h('div', { class: 'grow' },
+        h('div', { class: 'kpi-label' }, c === 'shopping' ? 'Shopping' : CAT[c].label),
+        h('div', { class: 'amt num' }, money(v.total)),
+        h('div', { class: 'tiny faint' }, v.total ? `${share}% · ${money(v.total - v.paid)} pending` : 'No entries yet')));
+      return card;
     })),
+    chapterHead('03.', 'Flow & attention', 'Where money goes and unpaid items'),
     h('div', { class: 'dash2' },
-      h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Where the money goes'), h('span', { class: 'small muted' }, monthLabel(d.month))), breakdown(), h('h2', { style: { fontSize: '14px', margin: '22px 0 8px' }, class: 'muted' }, 'Last 6 months'), trendChart()),
-      h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Needs attention'), h('a', { class: 'small', href: '#/expenses' }, 'All bills')), attentionList())),
+      h('div', { class: 'card' },
+        h('div', { class: 'card-head' }, h('h2', null, 'Where the money goes'), h('span', { class: 'small muted' }, monthLabel(d.month))),
+        breakdown(),
+        h('h2', { style: { fontSize: '14px', margin: '22px 0 8px' }, class: 'muted' }, 'Last 6 months'),
+        trendChart()),
+      h('div', { class: 'card' },
+        h('div', { class: 'card-head' }, h('h2', null, 'Needs attention'), h('a', { class: 'small', href: '#/expenses' }, 'All bills')),
+        attentionList())),
+    chapterHead('04.', 'Ledger feed', 'Recent entries, member payouts & live activity'),
     h('div', { class: 'dash2' },
-      h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Recent this month'), h('a', { class: 'small', href: '#/expenses' }, 'View all')),
-        d.entries.length ? h('div', { class: 'list' }, d.entries.slice(0, 6).map((e) => entryRow(e, true))) : emptyState('receipt', 'No expenses recorded for this month yet.', canAdd('expense') ? 'Add expense' : null, () => openEntryModal({ type: 'expense' }))),
+      h('div', { class: 'card' },
+        h('div', { class: 'card-head' }, h('h2', null, 'Recent this month'), h('a', { class: 'small', href: '#/expenses' }, 'View all')),
+        d.entries.length ? h('div', { class: 'list' }, d.entries.slice(0, 6).map((e) => entryRow(e, true))) : emptyState('receipt', 'No expenses recorded for this month yet.', isAdmin() ? 'Add expense' : null, () => openEntryModal({ type: 'expense' }))),
       h('div', { class: 'stack' },
         h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Paid by')), contributions()),
         h('div', { class: 'card activity' }, h('div', { class: 'card-head' }, h('h2', null, 'Activity')), activity()))));
 }
+
 function positionBanner() {
   const d = D(); if (activeMembers().length < 2) return null;
   const mine = d.balances.find((b) => b.memberId === d.me.id)?.net || 0;
@@ -380,17 +577,20 @@ function positionBanner() {
   const sug = d.suggestions.find((x) => x.from === d.me.id);
   return h('a', { class: 'position ' + (owe ? 'owe' : 'owed'), href: '#/balances' },
     h('span', { class: 'position-ico' }, icon('scale')),
-    h('div', { class: 'grow' }, h('div', { class: 'position-title' }, owe ? `You owe ${money(-mine)}` : `You are owed ${money(mine)}`),
-      h('div', { class: 'tiny' }, owe && sug ? `Suggested: pay ${memberById(sug.to).name} ${money(sug.amount)}` : 'Across all months · see who owes you')),
+    h('div', { class: 'grow' },
+      h('div', { class: 'position-title' }, owe ? `You owe ${money(-mine)}` : `You are owed ${money(mine)}`),
+      h('div', { class: 'tiny muted' }, owe && sug ? `Suggested: pay ${memberById(sug.to).name} ${money(sug.amount)}` : 'Across all months · view balances')),
     icon('right'));
 }
+
 function breakdown() {
   const d = D(), t = d.totals;
-  if (!t.total) return emptyState('receipt', 'Add your first expense or bill to see where the money goes.', canAdd('expense') ? 'Add expense' : null, () => openEntryModal({ type: 'expense' }));
+  if (!t.total) return emptyState('receipt', 'Add your first expense or bill to see where the money goes.', isAdmin() ? 'Add expense' : null, () => openEntryModal({ type: 'expense' }));
   return h('div', null,
     h('div', { class: 'stackbar', role: 'img', 'aria-label': 'Spending by category' }, d.categories.filter((c) => t.byCategory[c].total > 0).map((c) => h('i', { class: 'bg-' + c, title: `${CAT[c].label}: ${money(t.byCategory[c].total)}`, style: { width: (t.byCategory[c].total / t.total) * 100 + '%' } }))),
     h('div', { class: 'legend' }, d.categories.filter((c) => t.byCategory[c].total > 0).map((c) => h('span', null, h('b', { class: 'bg-' + c }), `${CAT[c].label} ${money(t.byCategory[c].total)}`))));
 }
+
 function niceMax(v) { const mag = Math.pow(10, Math.floor(Math.log10(v))); const n = v / mag; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * mag; }
 function trendChart() {
   const d = D(); const phone = window.innerWidth < 600; const W = phone ? 340 : 520, H = phone ? 180 : 190, pl = 46, pr = 6, pt = 10, pb = 24, iw = W - pl - pr, ih = H - pt - pb;
@@ -398,20 +598,34 @@ function trendChart() {
   if (!max) return h('div', { class: 'empty' }, 'No history yet.');
   const nice = niceMax(max);
   const svg = h('svg', { class: 'chart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Spending over the last six months' });
+  const tip = h('div', { class: 'chart-tip' },
+    h('span', { class: 'muted' }, 'Hover or tap a month bar to inspect'),
+    h('span', { class: 'num', style: { fontWeight: '700' } }, money(d.totals.total)));
+  const showTip = (t) => {
+    const top = d.categories.map((c) => [c, t.byCategory[c] || 0]).sort((a, b) => b[1] - a[1])[0];
+    tip.replaceChildren(
+      h('span', null, monthLabel(t.month) + (top && top[1] > 0 ? ` · Top: ${CAT[top[0]].label} (${money(top[1])})` : '')),
+      h('span', { class: 'num', style: { fontWeight: '700' } }, money(t.total)));
+  };
   for (let i = 0; i <= 4; i++) {
     const y = pt + ih - (ih * i) / 4;
     svg.append(h('line', { class: 'grid', x1: pl, x2: W - pr, y1: y, y2: y }), h('text', { x: pl - 6, y: y + 4, 'text-anchor': 'end' }, i ? compact((nice * i) / 4) : '0'));
   }
-  const bw = iw / d.trend.length, barw = bw * 0.55;
+  const bw = iw / d.trend.length, barw = bw * 0.56;
   d.trend.forEach((t, i) => {
     const x = pl + i * bw + (bw - barw) / 2; let yy = pt + ih;
-    const g = h('g', { class: t.month === d.month ? 'cur' : null }, h('title', null, `${monthLabel(t.month)}: ${money(t.total)}`));
+    const g = h('g', {
+      class: 'bar-col' + (t.month === d.month ? ' cur' : ''),
+      onmouseenter: () => showTip(t),
+      onclick: () => setMonth(t.month),
+    }, h('title', null, `${monthLabel(t.month)}: ${money(t.total)}`));
     for (const c of d.categories) { const hh = (t.byCategory[c] / nice) * ih; if (hh <= 0) continue; yy -= hh; g.append(h('rect', { class: 'fill-' + c, x, y: yy, width: barw, height: hh })); }
     g.append(h('text', { x: x + barw / 2, y: H - 6, 'text-anchor': 'middle' }, monthLabel(t.month, true)));
     svg.append(g);
   });
-  return svg;
+  return h('div', { class: 'chart-wrap' }, svg, tip);
 }
+
 function dueText(e) {
   if (!e.due) return 'No due date';
   const n = daysBetween(D().today, e.due);
@@ -426,40 +640,130 @@ function attentionList() {
   if (!open.length) return emptyState('check', 'Nothing pending. You are all caught up.');
   return h('div', { class: 'list' }, open.map((e) => h('div', { class: 'item' }, catTile(e.category),
     h('div', { class: 'grow' }, h('div', { class: 'title' }, e.title), h('div', { class: 'tiny due ' + dueTone(e) }, dueText(e))),
-    h('div', { class: 'right' }, h('div', { class: 'amount' }, money(e.remaining)), canPay() ? h('button', { class: 'btn sm', onclick: () => openPaymentModal({ entryId: e.id }) }, 'Pay') : null))));
+    h('div', { class: 'right' },
+      h('div', { class: 'amount' }, money(e.remaining)),
+      isAdmin() ? h('div', { class: 'row gap-s', style: { marginTop: '4px', justifyContent: 'flex-end' } },
+        h('button', { class: 'btn sm primary', onclick: () => openMarkPaidModal(e) }, 'Mark paid'),
+        e.paid > 0 ? h('button', { class: 'btn sm', onclick: () => markUnpaid(e) }, "Didn't pay") : null) : null))));
 }
 function contributions() {
   const d = D(); const rows = d.members.filter((m) => !m.removed || d.contributions[m.id]).map((m) => [m, d.contributions[m.id] || 0]);
   const max = Math.max(1, ...rows.map((r) => r[1]));
   if (!rows.some((r) => r[1])) return h('div', { class: 'empty' }, 'No payments recorded yet.');
   return h('div', { class: 'stack' }, rows.sort((a, b) => b[1] - a[1]).map(([m, v]) => h('div', { class: 'row' }, avatar(m, 's'), h('div', { class: 'grow' }, h('div', { class: 'row between small' }, h('span', null, m.name), h('b', { class: 'num' }, money(v))),
-    h('div', { class: 'progress', style: { marginTop: '4px', height: '6px' } }, h('i', { style: { width: (v / max) * 100 + '%', background: 'var(--accent)' } }))))));
+    h('div', { class: 'progress', style: { marginTop: '4px', height: '7px' } }, h('i', { style: { width: (v / max) * 100 + '%', background: 'var(--accent-2)' } }))))));
 }
 function activity() {
   const a = D().activity; if (!a.length) return h('div', { class: 'empty' }, 'Nothing yet.');
   return h('ul', null, a.slice(0, 8).map((x) => h('li', null, avatar(memberById(x.memberId), 's'), h('div', { class: 'grow small' }, x.text, h('div', { class: 'tiny faint' }, timeAgo(x.at))))));
 }
 
+/* ───────── quick mark paid / unpaid ("he paid, he didn't") ───────── */
+function openMarkPaidModal(e) {
+  if (!isAdmin()) return;
+  const d = D();
+  modal('Mark as paid', (body, close) => {
+    const err = h('div', { class: 'err hidden' });
+    const members = activeMembers();
+    body.append(
+      h('p', { class: 'muted small' }, `Choose who paid ${e.title} (${money(e.remaining)} remaining):`),
+      h('div', { class: 'stack gap-s' }, members.map((m) => {
+        const btn = h('button', {
+          type: 'button',
+          class: 'btn ' + (m.id === d.me.id ? 'primary' : ''),
+          style: { justifyContent: 'flex-start' },
+          onclick: () => withBusy(btn, err, async () => {
+            await api(`/entries/${e.id}/mark-paid`, { method: 'POST', body: { payer: m.id } });
+            close(); toast(`Marked paid by ${m.name}`); await refresh();
+          }),
+        }, avatar(m, 's'), `${m.name}${m.id === d.me.id ? ' (me)' : ''} paid full ${money(e.remaining)}`);
+        return btn;
+      })),
+      err,
+      h('div', { class: 'modal-actions' },
+        h('button', { type: 'button', class: 'btn sm ghost', onclick: () => { close(); openPaymentModal({ entryId: e.id }); } }, 'Partial or custom payment…'),
+        h('button', { type: 'button', class: 'btn sm', onclick: close }, 'Cancel')));
+  });
+}
+
+async function markUnpaid(e) {
+  if (!isAdmin()) return;
+  if (e.payers && e.payers.length > 1) {
+    modal('Mark unpaid / undo payment', (body, close) => {
+      const err = h('div', { class: 'err hidden' });
+      body.append(
+        h('p', { class: 'muted small' }, `Choose which payment to undo on “${e.title}”, or clear all payments:`),
+        h('div', { class: 'stack gap-s' }, e.payers.map((p) => {
+          const m = memberById(p.memberId);
+          const btn = h('button', {
+            type: 'button',
+            class: 'btn',
+            style: { justifyContent: 'space-between' },
+            onclick: () => withBusy(btn, err, async () => {
+              await api(`/entries/${e.id}/mark-unpaid`, { method: 'POST', body: { paymentId: p.id } });
+              close(); toast(`${m.name} didn't pay — updated`); await refresh();
+            }),
+          }, h('span', { class: 'row gap-s' }, avatar(m, 's'), `${m.name} (${fmtDate(p.date)})`), h('span', { class: 'num' }, money(p.amount)));
+          return btn;
+        })),
+        err,
+        h('div', { class: 'modal-actions' },
+          h('button', { type: 'button', class: 'btn', onclick: close }, 'Cancel'),
+          h('button', { type: 'button', class: 'btn danger solid', onclick: async () => {
+            await api(`/entries/${e.id}/mark-unpaid`, { method: 'POST', body: {} });
+            close(); toast('Marked as unpaid'); await refresh();
+          } }, 'Mark all unpaid')));
+    });
+    return;
+  }
+  try {
+    await api(`/entries/${e.id}/mark-unpaid`, { method: 'POST', body: {} });
+    toast(`Marked “${e.title}” as unpaid`);
+    await refresh();
+  } catch (err) { toast(err.message); }
+}
+
 /* ───────── expenses ───────── */
-function statusBadge(e) {
-  return e.status === 'paid' ? h('span', { class: 'badge good' }, 'Paid') : e.overdue ? h('span', { class: 'badge bad' }, 'Overdue') : e.status === 'partial' ? h('span', { class: 'badge warn' }, 'Part-paid') : h('span', { class: 'badge warn' }, 'Pending');
+function statusStamp(e) {
+  return e.status === 'paid'
+    ? h('span', { class: 'stamp good' }, 'Paid')
+    : e.overdue
+      ? h('span', { class: 'stamp bad' }, 'Overdue')
+      : e.status === 'partial'
+        ? h('span', { class: 'stamp warn' }, 'Part-paid')
+        : h('span', { class: 'stamp warn' }, 'Pending');
 }
 function entryRow(e, compactRow = false) {
-  const meta = [compactRow ? fmtDate(e.date) : null, CAT[e.category].label, e.type === 'bill' ? 'Bill' : 'Expense'];
+  const paidBy = payerNames(e);
+  const meta = [
+    compactRow ? fmtDate(e.date) : null,
+    CAT[e.category].label,
+    e.type === 'bill' ? 'Bill' : 'Expense',
+    paidBy ? `Paid by ${paidBy}` : 'Unpaid',
+  ];
   if (e.due && e.remaining > 0) meta.push('Due ' + fmtDate(e.due));
   if (!compactRow && e.split.length > 1) meta.push(`split ${e.split.length} ways`);
   const acts = [];
-  if (!compactRow) {
-    if (e.remaining > 0 && canPay()) acts.push(h('button', { class: 'btn sm', onclick: () => openPaymentModal({ entryId: e.id }) }, 'Pay'));
-    if (canAdd(e.type)) acts.push(h('button', { class: 'btn sm ghost icon', title: 'Copy to next month', 'aria-label': 'Copy to next month', onclick: () => openEntryModal({ prefill: e }) }, icon('repeat')));
-    if (canEdit(e)) acts.push(h('button', { class: 'btn sm ghost icon', title: 'Edit', 'aria-label': 'Edit', onclick: () => openEntryModal({ entry: e }) }, icon('edit')),
-      h('button', { class: 'btn sm ghost icon danger', title: 'Delete', 'aria-label': 'Delete', onclick: () => deleteEntry(e) }, icon('trash')));
+  if (isAdmin()) {
+    if (e.remaining > 0) acts.push(h('button', { class: 'btn sm primary', onclick: () => openMarkPaidModal(e) }, compactRow ? 'Paid' : 'Mark paid'));
+    if (e.paid > 0) acts.push(h('button', { class: 'btn sm', title: 'Mark as unpaid (didn’t pay)', onclick: () => markUnpaid(e) }, "Didn't pay"));
+    if (!compactRow) {
+      acts.push(h('button', { class: 'btn sm ghost icon', title: 'Copy to next month', 'aria-label': 'Copy to next month', onclick: () => openEntryModal({ prefill: e }) }, icon('repeat')));
+      acts.push(h('button', { class: 'btn sm ghost icon', title: 'Edit', 'aria-label': 'Edit', onclick: () => openEntryModal({ entry: e }) }, icon('edit')));
+      acts.push(h('button', { class: 'btn sm ghost icon danger', title: 'Delete', 'aria-label': 'Delete', onclick: () => deleteEntry(e) }, icon('trash')));
+    }
   }
-  return h('div', { class: 'item' }, catTile(e.category),
-    h('div', { class: 'grow' }, h('div', { class: 'title' }, e.title), h('div', { class: 'tiny faint' }, meta.filter(Boolean).join(' · ')), e.notes && !compactRow ? h('div', { class: 'tiny muted' }, e.notes) : null,
-      e.status === 'partial' ? h('div', { class: 'progress', style: { marginTop: '6px', height: '5px', maxWidth: '180px' } }, h('i', { style: { width: (e.paid / e.amount) * 100 + '%' } })) : null),
-    h('div', { class: 'right' }, h('div', { class: 'amount' }, money(e.amount)), h('div', { style: { marginTop: '2px' } }, statusBadge(e), e.status === 'partial' ? h('div', { class: 'tiny faint' }, money(e.remaining) + ' left') : null)),
-    acts.length ? h('div', { class: 'row', style: { gap: '2px' } }, acts) : null);
+  return h('div', { class: 'item' },
+    catTile(e.category),
+    h('div', { class: 'grow' },
+      h('div', { class: 'title' }, e.title),
+      h('div', { class: 'tiny faint' }, meta.filter(Boolean).join(' · ')),
+      e.notes && !compactRow ? h('div', { class: 'tiny muted' }, e.notes) : null,
+      e.status === 'partial' ? h('div', { class: 'progress', style: { marginTop: '6px', height: '6px', maxWidth: '180px' } }, h('i', { style: { width: (e.paid / e.amount) * 100 + '%' } })) : null),
+    h('div', { class: 'right' },
+      h('div', { class: 'amount' }, money(e.amount)),
+      h('div', { style: { marginTop: '3px' } }, statusStamp(e), e.status === 'partial' ? h('div', { class: 'tiny faint', style: { marginTop: '2px' } }, money(e.remaining) + ' left') : null)),
+    acts.length ? h('div', { class: 'actions-cell' }, acts) : null);
 }
 async function deleteEntry(e) {
   if (!(await confirmBox('Delete this entry?', `“${e.title}” and any payments recorded against it will be removed for everyone.`))) return;
@@ -478,17 +782,18 @@ function pageExpenses() {
     list.replaceChildren(...(rows.length ? groups.map((g) => h('section', { class: 'day' },
       h('div', { class: 'day-head' }, h('span', null, dayLabel(g.date)), h('span', { class: 'num' }, money(g.rows.reduce((t, e) => t + e.amount, 0)))),
       h('div', { class: 'list' }, g.rows.map((e) => entryRow(e)))))
-      : [d.entries.length ? h('div', { class: 'empty' }, 'Nothing matches those filters.') : emptyState('receipt', 'No expenses or bills this month yet.', canAdd('expense') ? 'Add the first one' : null, () => openEntryModal({ type: 'expense' }))]));
+      : [d.entries.length ? h('div', { class: 'empty' }, 'Nothing matches those filters.') : emptyState('receipt', 'No expenses or bills this month yet.', isAdmin() ? 'Add the first one' : null, () => openEntryModal({ type: 'expense' }))]));
   };
   const search = h('input', { id: 'q', type: 'search', class: 'search', placeholder: 'Search…', value: f.q, 'aria-label': 'Search', oninput: (e) => { f.q = e.target.value; draw(); } });
   const cat = h('select', { value: f.cat, 'aria-label': 'Category', onchange: (e) => { f.cat = e.target.value; draw(); } }, h('option', { value: 'all' }, 'All categories'), d.categories.map((c) => h('option', { value: c }, CAT[c].label)));
   const st = h('select', { value: f.status, 'aria-label': 'Status', onchange: (e) => { f.status = e.target.value; draw(); } }, [['all', 'Any status'], ['pending', 'Unpaid / part-paid'], ['overdue', 'Overdue'], ['paid', 'Paid']].map(([v, l]) => h('option', { value: v }, l)));
   draw();
   return h('div', null,
-    topbar('Expenses & Bills', 'Everything recorded for the household', monthNav()),
+    topbar('Expenses & Bills', isAdmin() ? 'Admin ledger — add, edit, and mark paid or unpaid' : 'View-only ledger for the household', monthNav()),
+    roleNotice(),
     h('div', { class: 'row wrap add-row' },
-      h('button', { class: 'btn primary', onclick: () => openEntryModal({ type: 'expense' }) }, icon('plus'), 'Add expense'),
-      h('button', { class: 'btn', onclick: () => openEntryModal({ type: 'bill' }) }, icon('plus'), 'Add bill'),
+      isAdmin() ? h('button', { class: 'btn primary', onclick: () => openEntryModal({ type: 'expense' }) }, icon('plus'), 'Add expense') : null,
+      isAdmin() ? h('button', { class: 'btn', onclick: () => openEntryModal({ type: 'bill' }) }, icon('plus'), 'Add bill') : null,
       h('button', { class: 'btn ghost', onclick: exportCsv }, icon('download'), 'Export CSV')),
     h('div', { class: 'card' }, h('div', { class: 'toolbar' }, search, cat, st), summary, h('div', { class: 'days' }, list)));
 }
@@ -496,9 +801,10 @@ async function exportCsv() {
   try { const b = await api('/export.csv?month=' + S.month, { blob: true }); const a = h('a', { href: URL.createObjectURL(b), download: `${S.config.appName}-${S.month}.csv` }); document.body.append(a); a.click(); a.remove(); }
   catch (e) { toast(e.message); }
 }
+
 function openEntryModal(opts = {}) {
+  if (!isAdmin()) { toast('Only the household admin can add or edit entries.'); return; }
   const editing = opts.entry, pre = editing || opts.prefill || { type: opts.type || 'expense' }, me = D().me;
-  if (!editing && !canAdd(pre.type || 'expense') && !canAdd(pre.type === 'bill' ? 'expense' : 'bill')) { toast("You don't have permission to add entries. Ask an admin."); return; }
   const title0 = editing ? 'Edit entry' : opts.prefill ? 'Copy to next month' : pre.type === 'bill' ? 'Add a bill' : 'Add an expense';
   modal(title0, (body, close) => {
     let type = pre.type || 'expense', payerTouched = false, splitTouched = false;
@@ -509,7 +815,7 @@ function openEntryModal(opts = {}) {
     const amount = h('input', { type: 'number', step: '0.01', min: '0.01', inputmode: 'decimal', required: true, value: pre.amount ? (pre.amount / 100).toFixed(2) : '', placeholder: '0.00' });
     const date = h('input', { type: 'date', required: true, value: copy ? addMonthsToDate(pre.date, 1) : pre.date || todayStr() });
     const due = h('input', { type: 'date', value: copy && pre.due ? addMonthsToDate(pre.due, 1) : pre.due || '' });
-    const payer = h('select', { onchange: () => { payerTouched = true; syncPaid(); } }, h('option', { value: '' }, 'Not paid yet'), activeMembers().map((m) => h('option', { value: m.id }, m.id === me.id ? m.name + ' (me)' : m.name)));
+    const payer = h('select', { onchange: () => { payerTouched = true; syncPaid(); } }, h('option', { value: '' }, 'Not paid yet (unpaid)'), activeMembers().map((m) => h('option', { value: m.id }, m.id === me.id ? m.name + ' (me)' : m.name)));
     payer.value = (!editing && !copy && type === 'expense') ? me.id : '';
     const paidAmt = h('input', { type: 'number', step: '0.01', min: '0.01', inputmode: 'decimal', placeholder: 'Full amount' });
     const paidWrap = field('Amount paid so far (optional)', paidAmt, 'Leave empty if the full amount was paid.');
@@ -522,6 +828,13 @@ function openEntryModal(opts = {}) {
     const notes = h('textarea', { maxlength: 500, placeholder: 'Optional note' }, '');
     notes.value = pre.notes || '';
     const err = h('div', { class: 'err hidden' }); const btn = h('button', { class: 'btn primary', type: 'submit' }, editing ? 'Save changes' : 'Add');
+
+    const editPayStatus = editing ? h('div', { class: 'role-note', style: { marginBottom: 0 } },
+      h('span', null, editing.paid > 0 ? `Paid ${money(editing.paid)} (${payerNames(editing) || 'recorded'})` : 'Currently unpaid'),
+      editing.paid > 0
+        ? h('button', { type: 'button', class: 'btn sm', onclick: async () => { close(); await markUnpaid(editing); } }, "Didn't pay (mark unpaid)")
+        : h('button', { type: 'button', class: 'btn sm primary', onclick: () => { close(); openMarkPaidModal(editing); } }, 'Mark paid')) : null;
+
     body.append(h('form', { class: 'stack', onsubmit: (e) => { e.preventDefault(); withBusy(btn, err, async () => {
       const b = { type, category: category.value, title: title.value, amount: amount.value, date: date.value, due: due.value || null, notes: notes.value || null };
       if (!editing || splitTouched) { if (!splitIds.size) throw new Error('Pick at least one person to split between'); b.split = [...splitIds]; }
@@ -529,9 +842,9 @@ function openEntryModal(opts = {}) {
       await api(editing ? '/entries/' + editing.id : '/entries', { method: editing ? 'PATCH' : 'POST', body: b });
       close(); toast(editing ? 'Changes saved' : 'Added'); S.month = date.value.slice(0, 7); await refresh();
     }); } },
-      editing ? null : h('div', null, seg.el), field('Category', category), field('Title', title),
+      editing ? editPayStatus : h('div', null, seg.el), field('Category', category), field('Title', title),
       h('div', { class: 'grid2' }, field('Amount', amount), field('Date', date)), field('Due date (optional)', due),
-      editing ? null : field('Paid by', payer), editing ? null : paidWrap,
+      editing ? null : field('Payment status', payer), editing ? null : paidWrap,
       h('div', { class: 'field' }, h('label', null, 'Split between'), chips, h('span', { class: 'tiny faint' }, 'Costs are shared equally among the people selected.')),
       field('Notes', notes), err, h('div', { class: 'modal-actions' }, h('button', { type: 'button', class: 'btn', onclick: close }, 'Cancel'), btn)));
     syncPaid();
@@ -540,7 +853,7 @@ function openEntryModal(opts = {}) {
 
 /* ───────── payments ───────── */
 function openPaymentModal(pre = {}) {
-  if (!canPay()) { toast("You don't have permission to record payments. Ask an admin."); return; }
+  if (!isAdmin()) { toast('Only the household admin can record payments.'); return; }
   const d = D(), me = d.me;
   modal('Record a payment', (body, close) => {
     let mode = pre.to ? 'settle' : 'bill';
@@ -549,7 +862,7 @@ function openPaymentModal(pre = {}) {
     const entry = h('select', { onchange: () => { const e = open.find((x) => x.id === entry.value); if (e) amount.value = (e.remaining / 100).toFixed(2); } },
       open.length ? open.map((e) => h('option', { value: e.id }, `${e.title} — ${money(e.remaining)} left`)) : [h('option', { value: '' }, 'No unpaid bills')]);
     if (pre.entryId && open.some((e) => e.id === pre.entryId)) entry.value = pre.entryId;
-    const payer = h('select', { disabled: !isAdmin(), onchange: () => fillTo() }, activeMembers().map((m) => h('option', { value: m.id }, m.id === me.id ? m.name + ' (me)' : m.name)));
+    const payer = h('select', { onchange: () => fillTo() }, activeMembers().map((m) => h('option', { value: m.id }, m.id === me.id ? m.name + ' (me)' : m.name)));
     payer.value = pre.payer || me.id;
     const to = h('select');
     const fillTo = () => { const cur = to.value; to.replaceChildren(...activeMembers().filter((m) => m.id !== payer.value).map((m) => h('option', { value: m.id }, m.name))); if (pre.to && !cur) to.value = pre.to; else if (cur) to.value = cur; };
@@ -572,32 +885,35 @@ function openPaymentModal(pre = {}) {
   });
 }
 function pagePayments() {
-  const d = D(); const canDel = (p) => isAdmin() || p.createdBy === d.me.id;
+  const d = D();
   const rows = d.payments.map((p) => {
     const payer = memberById(p.payer), to = p.to ? memberById(p.to) : null;
     return h('div', { class: 'item' }, avatar(payer), h('div', { class: 'grow' },
       h('div', { class: 'title' }, to ? `${payer.name} paid ${to.name}` : `${payer.name} paid ${p.entryTitle || 'a bill'}`),
       h('div', { class: 'tiny faint' }, [fmtDate(p.date), to ? 'Settle up' : 'Bill payment', p.note].filter(Boolean).join(' · '))),
       h('div', { class: 'amount' }, money(p.amount)),
-      canDel(p) ? h('button', { class: 'btn sm ghost icon danger', 'aria-label': 'Delete payment', onclick: async () => {
-        if (!(await confirmBox('Delete this payment?', 'The bill will show the amount as unpaid again.'))) return;
-        try { await api('/payments/' + p.id, { method: 'DELETE' }); await refresh(); } catch (e) { toast(e.message); } } }, icon('trash')) : null);
+      isAdmin() ? h('button', { class: 'btn sm danger', onclick: async () => {
+        if (!(await confirmBox("Mark as unpaid (didn't pay)?", 'This payment will be removed and the bill or balance will reopen.'))) return;
+        try { await api('/payments/' + p.id, { method: 'DELETE' }); toast('Marked as unpaid'); await refresh(); } catch (e) { toast(e.message); } } }, "Didn't pay") : null);
   });
-  return h('div', null, topbar('Payments', 'Who paid what, and when', monthNav()),
-    h('div', { style: { marginBottom: '14px' } }, h('button', { class: 'btn primary', onclick: () => openPaymentModal() }, icon('plus'), 'Record payment')),
-    h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, `Payments in ${monthLabel(d.month)}`), h('span', { class: 'small muted' }, money(d.payments.reduce((s, p) => s + p.amount, 0)) + ' total')),
-      rows.length ? h('div', { class: 'list' }, rows) : emptyState('wallet', 'No payments recorded this month.', canPay() ? 'Record payment' : null, () => openPaymentModal())));
+  return h('div', null, topbar('Payments', isAdmin() ? 'Record who paid or undo a payment' : 'View-only log of household payments', monthNav()),
+    roleNotice(),
+    isAdmin() ? h('div', { style: { marginBottom: '14px' } }, h('button', { class: 'btn primary', onclick: () => openPaymentModal() }, icon('plus'), 'Record payment')) : null,
+    h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, `Payments in ${monthLabel(d.month)}`), h('span', { class: 'small muted num' }, money(d.payments.reduce((s, p) => s + p.amount, 0)) + ' total')),
+      rows.length ? h('div', { class: 'list' }, rows) : emptyState('wallet', 'No payments recorded this month.', isAdmin() ? 'Record payment' : null, () => openPaymentModal())));
 }
 
 /* ───────── balances ───────── */
 function pageBalances() {
   const d = D(); const rows = d.balances.map((b) => [memberById(b.memberId), b.net]).filter(([m, n]) => !m.removed || n !== 0);
   const mine = d.balances.find((b) => b.memberId === d.me.id)?.net || 0;
-  const summary = h('div', { class: 'card mybal ' + (mine < 0 ? 'owe' : mine > 0 ? 'owed' : 'even') },
+  const summary = tilt3d(h('div', { class: 'card mybal ' + (mine < 0 ? 'owe' : mine > 0 ? 'owed' : 'even') },
     h('div', { class: 'kpi-label' }, 'Your position'),
-    h('div', { class: 'big num' }, mine === 0 ? 'All settled' : money(Math.abs(mine))),
-    h('div', { class: 'small' }, mine < 0 ? 'You owe the household. Record a settle-up once you have paid.' : mine > 0 ? 'The household owes you this much.' : 'You do not owe anyone and nobody owes you.'));
-  return h('div', null, topbar('Balances', 'Who is owed, and who owes, across all months'), summary,
+    h('div', { class: 'big num kinetic-num' }, mine === 0 ? 'All settled' : money(Math.abs(mine))),
+    h('div', { class: 'small' }, mine < 0 ? 'You owe the household. Once you pay, the admin marks it settled.' : mine > 0 ? 'The household owes you this much.' : 'You do not owe anyone and nobody owes you.')), 4);
+  return h('div', null, topbar('Balances', 'Who is owed, and who owes, across all months'),
+    roleNotice(),
+    summary,
     h('div', { class: 'dash2' },
       h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Where everyone stands')),
         h('div', { class: 'list' }, rows.map(([m, n]) => h('div', { class: 'item' }, avatar(m), h('div', { class: 'grow' }, h('div', { class: 'title' }, m.name + (m.id === d.me.id ? ' (you)' : '') + (m.removed ? ' (left)' : '')),
@@ -606,73 +922,122 @@ function pageBalances() {
       h('div', { class: 'stack' },
         h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Suggested settle-ups')),
           d.suggestions.length ? h('div', { class: 'list' }, d.suggestions.map((s) => h('div', { class: 'item' }, avatar(memberById(s.from), 's'), h('div', { class: 'grow small' }, `${memberById(s.from).name} pays ${memberById(s.to).name}`),
-            h('b', { class: 'num' }, money(s.amount)), canPay() && (isAdmin() || s.from === d.me.id) ? h('button', { class: 'btn sm', onclick: () => openPaymentModal({ to: s.to, payer: s.from, amount: s.amount }) }, 'Record') : null)))
+            h('b', { class: 'num' }, money(s.amount)), isAdmin() ? h('button', { class: 'btn sm primary', onclick: () => openPaymentModal({ to: s.to, payer: s.from, amount: s.amount }) }, 'Record') : null)))
             : h('div', { class: 'empty' }, 'Everyone is settled up.')),
-        h('div', { class: 'card small muted' }, h('b', null, 'How this works. '), 'When someone pays a shared cost, the others owe their equal share of it back. Positive balances are money owed to that person; negative balances are money they owe. Recording a settle-up payment brings balances back toward zero.'))));
+        h('div', { class: 'card small muted' }, h('b', null, 'How this works. '), 'When someone pays a shared cost, everyone in the split owes their equal share back. Positive balances are owed to that person; negative balances are owed by them.'))));
 }
 
-/* ───────── household ───────── */
+/* ───────── household, role switching & multi-device sessions ───────── */
 async function loadInvites() {
   const box = $('#invites-box'); if (!box) return;
   try {
     const inv = await api('/invites');
     box.replaceChildren(...(inv.length ? inv.map((i) => h('div', { class: 'item' }, h('span', { class: 'ico-wrap' }, icon('link')), h('div', { class: 'grow' },
-      h('div', { class: 'title' }, `${i.role === 'admin' ? 'Admin' : 'Member'} link`, ' ', h('span', { class: 'badge ' + (i.status === 'active' ? 'good' : '') }, i.status)),
+      h('div', { class: 'title' }, `${i.role === 'admin' ? 'Admin' : 'View-only member'} link`, ' ', h('span', { class: 'stamp ' + (i.status === 'active' ? 'good' : '') }, i.status)),
       h('div', { class: 'tiny faint' }, `By ${i.createdBy} · ${i.uses}${i.maxUses ? '/' + i.maxUses : ''} used · ` + (i.expiresAt ? 'expires ' + fmtDate(i.expiresAt.slice(0, 10)) : 'no expiry'))),
-      i.status === 'active' ? [h('button', { class: 'btn sm', onclick: () => copyText(`${baseUrl()}#/join/${i.token}`) }, icon('copy'), 'Copy'),
+      i.status === 'active' ? h('div', { class: 'actions-cell' }, h('button', { class: 'btn sm', onclick: () => copyText(`${baseUrl()}#/join/${i.token}`) }, icon('copy'), 'Copy'),
         h('button', { class: 'btn sm danger', onclick: async () => { if (!(await confirmBox('Revoke this link?', 'Nobody will be able to join with it any more. People who already joined stay.', 'Revoke'))) return;
-          try { await api('/invites/' + i.id, { method: 'DELETE' }); toast('Link revoked'); loadInvites(); } catch (e) { toast(e.message); } } }, 'Revoke')] : null))
+          try { await api('/invites/' + i.id, { method: 'DELETE' }); toast('Link revoked'); loadInvites(); } catch (e) { toast(e.message); } } }, 'Revoke')) : null))
       : [h('div', { class: 'empty' }, 'No invitation links yet.')]));
   } catch (e) { box.replaceChildren(h('div', { class: 'err' }, e.message)); }
 }
+
+async function loadSessions() {
+  const box = $('#sessions-box'); if (!box) return;
+  try {
+    const list = await api('/sessions');
+    box.replaceChildren(...(list.length ? list.map((s) => h('div', { class: 'item' },
+      h('span', { class: 'ico-wrap' }, icon('laptop')),
+      h('div', { class: 'grow' },
+        h('div', { class: 'title' }, s.deviceLabel, ' ', s.current ? h('span', { class: 'stamp accent' }, 'This device') : null),
+        h('div', { class: 'tiny faint' }, `Signed in ${fmtDate(s.createdAt.slice(0, 10))} · active ${timeAgo(s.lastSeenAt)}`)),
+      !s.current ? h('button', { class: 'btn sm danger', onclick: async () => {
+        try { await api('/sessions/' + s.id, { method: 'DELETE' }); toast('Device signed out'); loadSessions(); } catch (e) { toast(e.message); }
+      } }, 'Sign out') : null))
+      : [h('div', { class: 'empty' }, 'No active sessions.')]));
+  } catch (e) { box.replaceChildren(h('div', { class: 'err' }, e.message)); }
+}
+
 function openInviteModal() {
   modal('New invitation link', (body, close) => {
-    const role = h('select', null, h('option', { value: 'member' }, 'Member'), h('option', { value: 'admin' }, 'Admin'));
+    const role = h('select', null, h('option', { value: 'member' }, 'Member (view-only)'), h('option', { value: 'admin' }, 'Co-Admin'));
     const exp = h('select', { value: '168' }, [['24', '1 day'], ['168', '7 days'], ['720', '30 days'], ['', 'Never']].map(([v, l]) => h('option', { value: v }, l)));
     const max = h('input', { type: 'number', min: 1, max: 1000, placeholder: 'Unlimited' });
     const err = h('div', { class: 'err hidden' }); const btn = h('button', { class: 'btn primary', type: 'submit' }, 'Create link');
     body.append(h('form', { class: 'stack', onsubmit: (e) => { e.preventDefault(); withBusy(btn, err, async () => {
       const r = await api('/invites', { method: 'POST', body: { role: role.value, expiresInHours: exp.value ? Number(exp.value) : null, maxUses: max.value ? Number(max.value) : null } });
-      body.replaceChildren(h('p', { class: 'muted' }, 'Share this link with the person you want to invite. Anyone who opens it can join this household until it expires or you revoke it, so only send it to people you trust.'),
+      body.replaceChildren(h('p', { class: 'muted small' }, 'Share this link with the person you want to invite. Anyone who opens it can join this household until it expires or you revoke it.'),
         linkBox(`${baseUrl()}#/join/${r.token}`), h('div', { class: 'modal-actions' }, h('button', { class: 'btn primary', onclick: close }, 'Done')));
       loadInvites();
     }); } }, h('div', { class: 'grid2' }, field('Joins as', role), field('Expires after', exp)), field('Max number of people (optional)', max), err,
       h('div', { class: 'modal-actions' }, h('button', { type: 'button', class: 'btn', onclick: close }, 'Cancel'), btn)));
   });
 }
+
 function memberRow(m) {
   const d = D(), self = m.id === d.me.id;
-  const perm = (key, label) => h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: m[key], disabled: !isAdmin() || m.role === 'admin', onchange: async (e) => {
-    try { await api('/members/' + m.id, { method: 'PATCH', body: { [key]: e.target.checked } }); } catch (err) { toast(err.message); e.target.checked = !e.target.checked; } } }), label);
-  const role = isAdmin() ? h('select', { style: { width: 'auto' }, value: m.role, 'aria-label': 'Role', onchange: async (e) => { try { await api('/members/' + m.id, { method: 'PATCH', body: { role: e.target.value } }); await refresh(); } catch (err) { toast(err.message); await refresh(); } } },
-    h('option', { value: 'member' }, 'Member'), h('option', { value: 'admin' }, 'Admin')) : h('span', { class: 'badge ' + (m.role === 'admin' ? 'accent' : '') }, m.role === 'admin' ? 'Admin' : 'Member');
-  return h('div', { class: 'item', style: { alignItems: 'flex-start' } }, avatar(m), h('div', { class: 'grow stack gap-s' },
-    h('div', { class: 'row wrap' }, h('b', null, m.name), self ? h('span', { class: 'badge' }, 'You') : null, role),
-    m.role === 'member' ? h('div', { class: 'row wrap', style: { gap: '14px' } }, perm('canExpense', 'Add expenses'), perm('canBill', 'Add bills'), perm('canPayment', 'Record payments')) : h('div', { class: 'tiny faint' }, 'Admins can do everything'),
-    h('div', { class: 'tiny faint' }, 'Joined ' + fmtDate(m.joinedAt.slice(0, 10)))),
-    (isAdmin() || self) ? h('button', { class: 'btn sm danger', onclick: async () => {
-      if (!(await confirmBox(self ? 'Leave this household?' : `Remove ${m.name}?`, self ? 'You will lose access. The expenses you added stay in the household.' : `${m.name} will lose access immediately. Their past entries stay.`, self ? 'Leave' : 'Remove'))) return;
-      try { await api('/members/' + m.id, { method: 'DELETE' }); if (self) signOutLocal('You left the household.'); else { toast('Member removed'); await refresh(); } } catch (e) { toast(e.message); } } }, self ? 'Leave' : 'Remove') : null);
+  const roleCtrl = isAdmin()
+    ? h('select', { style: { width: 'auto' }, value: m.role, 'aria-label': 'Role', onchange: async (e) => {
+        try { await api('/members/' + m.id, { method: 'PATCH', body: { role: e.target.value } }); toast('Role updated'); await refresh(); }
+        catch (err) { toast(err.message); await refresh(); }
+      } }, h('option', { value: 'member' }, 'Member (view-only)'), h('option', { value: 'admin' }, 'Admin'))
+    : h('span', { class: 'stamp ' + (m.role === 'admin' ? 'accent' : '') }, m.role === 'admin' ? 'Admin' : 'View-only');
+
+  const transferBtn = (isAdmin() && !self && m.role === 'member')
+    ? h('button', { class: 'btn sm primary', onclick: async () => {
+        if (!(await confirmBox('Switch admin role?', `Make ${m.name} the household admin? You will become a view-only member and only ${m.name} will be able to add, edit, or mark payments.`, 'Switch admin'))) return;
+        try { await api(`/members/${m.id}/transfer-admin`, { method: 'POST', body: {} }); toast(`Switched admin role to ${m.name}`); await refresh(); }
+        catch (err) { toast(err.message); }
+      } }, icon('shield'), 'Switch admin to ' + m.name.split(' ')[0])
+    : null;
+
+  return h('div', { class: 'item', style: { alignItems: 'flex-start' } },
+    avatar(m),
+    h('div', { class: 'grow stack gap-s' },
+      h('div', { class: 'row wrap' }, h('b', null, m.name), self ? h('span', { class: 'stamp' }, 'You') : null, roleCtrl),
+      h('div', { class: 'tiny faint' },
+        (m.role === 'admin' ? 'Can add, edit, mark paid/unpaid & manage members' : 'View-only access') + ' · Joined ' + fmtDate(m.joinedAt.slice(0, 10)))),
+    h('div', { class: 'actions-cell' },
+      transferBtn,
+      (isAdmin() || self) ? h('button', { class: 'btn sm danger', onclick: async () => {
+        if (!(await confirmBox(self ? 'Leave this household?' : `Remove ${m.name}?`, self ? 'You will lose access. The expenses stay in the household.' : `${m.name} will lose access immediately. Past entries stay.`, self ? 'Leave' : 'Remove'))) return;
+        try { await api('/members/' + m.id, { method: 'DELETE' }); if (self) signOutLocal('You left the household.'); else { toast('Member removed'); await refresh(); } } catch (e) { toast(e.message); }
+      } }, self ? 'Leave' : 'Remove') : null));
 }
+
 function pageHousehold() {
   const d = D();
   const name = h('input', { type: 'text', maxlength: 60, value: d.household.name }); const cur = currencySelect(d.household.currency);
   const err = h('div', { class: 'err hidden' }); const sbtn = h('button', { class: 'btn primary', type: 'submit' }, 'Save settings');
-  return h('div', null, topbar('Household', 'Members, invitations and settings'),
+  return h('div', null, topbar('Household', 'Members, admin switching, multi-device sign-in & settings'),
     h('div', { class: 'dash2' },
       h('div', { class: 'stack' },
-        h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, `Members (${activeMembers().length})`)), h('div', { class: 'list' }, activeMembers().map(memberRow))),
+        h('div', { class: 'card' },
+          h('div', { class: 'card-head' }, h('h2', null, `Members (${activeMembers().length})`), h('span', { class: 'tiny faint' }, 'Only admins add or edit')),
+          h('div', { class: 'list' }, activeMembers().map(memberRow))),
         isAdmin() ? h('div', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', null, 'Invitation links'), h('button', { class: 'btn sm primary', onclick: openInviteModal }, icon('plus'), 'New link')),
-          h('p', { class: 'small muted', style: { marginTop: '-4px' } }, 'Links give access to this household only. Revoke a link at any time. Visitors without a link or sign-in see nothing.'), h('div', { id: 'invites-box', class: 'list' }, h('div', { class: 'empty' }, 'Loading…')))
-          : h('div', { class: 'card small muted' }, 'Only admins can create or revoke invitation links.')),
+          h('p', { class: 'small muted', style: { marginTop: '-4px' } }, 'Share private invitation links. Housemates join with view-only access unless you switch admin to them.'), h('div', { id: 'invites-box', class: 'list' }, h('div', { class: 'empty' }, 'Loading…')))
+          : h('div', { class: 'card small muted' }, 'Only the household admin can create or revoke invitation links.'),
+        h('div', { class: 'card' },
+          h('div', { class: 'card-head' },
+            h('h2', null, 'Active devices'),
+            h('button', { class: 'btn sm', onclick: async () => {
+              if (!(await confirmBox('Sign out all other devices?', 'Your current browser stays signed in; all other browsers and phones will be signed out.', 'Sign out others'))) return;
+              try { await api('/sessions/revoke-others', { method: 'POST', body: {} }); toast('Signed out other devices'); loadSessions(); } catch (e) { toast(e.message); }
+            } }, 'Sign out others')),
+          h('p', { class: 'small muted', style: { marginTop: '-4px' } }, 'Stay signed in across multiple devices at the same time, or revoke any device individually.'),
+          h('div', { id: 'sessions-box', class: 'list' }, h('div', { class: 'empty' }, 'Loading…')))),
       h('div', { class: 'stack' },
         isAdmin() ? h('form', { class: 'card stack', onsubmit: (e) => { e.preventDefault(); withBusy(sbtn, err, async () => { await api('/household', { method: 'PATCH', body: { name: name.value, currency: cur.value } }); toast('Settings saved'); await refresh(); }); } },
           h('h2', null, 'Household settings'), field('Household name', name), field('Currency', cur), err, sbtn) : null,
         h('div', { class: 'card stack' }, h('h2', null, 'Your account'),
-          h('div', { class: 'row' }, avatar(d.me, 'l'), h('div', { class: 'grow' }, h('b', null, d.me.name), h('div', { class: 'small muted' }, d.me.role === 'admin' ? 'Admin' : 'Member'))),
-          h('button', { class: 'btn', onclick: openProfile }, icon('edit'), 'Edit profile & photo'), h('button', { class: 'btn', onclick: openDeviceLink }, icon('link'), 'Sign in on another device'),
-          h('button', { class: 'btn', onclick: signOut }, icon('logout'), 'Sign out')))));
+          h('div', { class: 'row' }, avatar(d.me, 'l'), h('div', { class: 'grow' }, h('b', null, d.me.name), h('div', { class: 'small muted' }, d.me.role === 'admin' ? 'Admin' : 'View-only member'))),
+          h('button', { class: 'btn', onclick: openProfile }, icon('edit'), 'Edit profile & photo'),
+          h('button', { class: 'btn primary', onclick: openDeviceLink }, icon('link'), 'Sign in on another device'),
+          themeButton(false),
+          h('button', { class: 'btn danger', onclick: signOut }, icon('logout'), 'Sign out')))));
 }
+
 function openProfile() {
   const me = D().me;
   modal('Your profile', (body, close) => {
@@ -682,12 +1047,27 @@ function openProfile() {
       pick.el, field('Name', nm), err, h('div', { class: 'modal-actions' }, h('button', { type: 'button', class: 'btn danger', onclick: () => { close(); signOut(); } }, 'Sign out'), h('span', { class: 'grow' }), h('button', { type: 'button', class: 'btn', onclick: close }, 'Cancel'), btn)));
   });
 }
+
 function openDeviceLink() {
   modal('Sign in on another device', (body, close) => {
-    body.append(h('p', { class: 'muted' }, 'Create a one-time link that signs you in as yourself on your phone or another computer. It works once and expires in 15 minutes.'));
-    const btn = h('button', { class: 'btn primary' }, 'Create link'); const err = h('div', { class: 'err hidden' });
-    btn.addEventListener('click', () => withBusy(btn, err, async () => { const r = await api('/device-link', { method: 'POST' }); btn.replaceWith(linkBox(`${baseUrl()}#/device/${r.token}`)); }));
-    body.append(btn, err);
+    const singleCb = h('input', { type: 'checkbox', checked: false });
+    const btn = h('button', { class: 'btn primary' }, 'Create one-time link & code');
+    const err = h('div', { class: 'err hidden' });
+    const wrap = h('div', { class: 'stack' },
+      h('p', { class: 'muted small' }, 'Generate a one-time link or 8-character code to sign in as yourself on another phone or computer. Valid for 15 minutes.'),
+      h('label', { class: 'switch' }, singleCb, 'Sign out my other devices when used (1 device at a time)'),
+      btn, err);
+    btn.addEventListener('click', () => withBusy(btn, err, async () => {
+      const r = await api('/device-link', { method: 'POST', body: { singleDevice: singleCb.checked } });
+      wrap.replaceChildren(
+        h('p', { class: 'small muted' }, r.singleDevice ? 'Single-device mode active: using this will sign out your other devices.' : 'Multi-device mode: this device and your new device will both stay signed in.'),
+        h('div', { class: 'code-ticket' },
+          h('div', null, h('div', { class: 'tiny muted' }, 'Pairing code'), h('strong', null, r.code)),
+          h('button', { class: 'btn sm', onclick: () => copyText(r.code) }, icon('copy'), 'Copy code')),
+        h('div', { class: 'field' }, h('label', null, 'Or open direct sign-in link'), linkBox(`${baseUrl()}#/device/${r.token}`)),
+        h('div', { class: 'modal-actions' }, h('button', { class: 'btn primary', onclick: close }, 'Done')));
+    }));
+    body.append(wrap);
   });
 }
 async function signOut() { try { await api('/logout', { method: 'POST' }); } catch {} signOutLocal(); }
@@ -712,9 +1092,10 @@ async function boot() {
   try { S.config = await api('/config', { public: true }); } catch {}
   document.title = S.config.appName;
   window.addEventListener('hashchange', route);
+  window.addEventListener('scroll', updateScrollRail, { passive: true });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'n' || e.metaKey || e.ctrlKey || e.altKey || !token || !S.data || document.querySelector('dialog[open]')) return;
-    if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '') || !canAdd('expense')) return;
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '') || !isAdmin()) return;
     e.preventDefault(); openEntryModal({ type: 'expense' });
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && token && S.data) refresh(); });

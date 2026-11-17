@@ -1,0 +1,5 @@
+{
+  "name": "HomeLedger",
+  "description": "Shared household expenses and bills, live for everyone in the house.",
+  "requestFramePermissions": []
+}

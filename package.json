@@ -4,7 +4,10 @@
   "description": "Collaborative household expense & bill management",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
+    "dev": "node --no-warnings server.js",
+    "start": "node --no-warnings server.js",
+    "build": "node --check server.js && node --check public/app.js",
+    "lint": "node --check server.js && node --check public/app.js",
     "test": "node test/api.test.js"
   },
   "engines": { "node": ">=22.13" },
